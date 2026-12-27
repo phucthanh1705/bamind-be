@@ -7,20 +7,57 @@ x-service: &service
   env_file:
     - .env
   restart: unless-stopped
+  environment:
+    MONGODB_SRV: "false"
+    MONGODB_HOST: mongo
+    MONGODB_PORT: "27017"
+    MONGODB_USERNAME: ""
+    MONGODB_PASSWORD: ""
+    MONGODB_AUTH_SOURCE: ""
 
 services:
+  mongo:
+    image: mongo:8.0
+    container_name: bamind-mongo-local
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test:
+        ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
   identity:
     <<: *service
     container_name: identity-local
     command: ["bun", "dist/apps/identity-service/src/main.js"]
     environment:
       IDENTITY_GRPC_BIND: 0.0.0.0:50051
+      MONGODB_SRV: "false"
+      MONGODB_HOST: mongo
+      MONGODB_PORT: "27017"
+      MONGODB_USERNAME: ""
+      MONGODB_PASSWORD: ""
+      MONGODB_AUTH_SOURCE: ""
+    depends_on:
+      mongo:
+        condition: service_healthy
   workspace:
     <<: *service
     container_name: workspace-local
     command: ["bun", "dist/apps/workspace-service/src/main.js"]
     environment:
       WORKSPACE_GRPC_BIND: 0.0.0.0:50052
+      MONGODB_SRV: "false"
+      MONGODB_HOST: mongo
+      MONGODB_PORT: "27017"
+      MONGODB_USERNAME: ""
+      MONGODB_PASSWORD: ""
+      MONGODB_AUTH_SOURCE: ""
+    depends_on:
+      mongo:
+        condition: service_healthy
   gateway:
     <<: *service
     container_name: gateway-local
@@ -29,8 +66,19 @@ services:
       GATEWAY_PORT: "3001"
       IDENTITY_GRPC_ADDRESS: identity:50051
       WORKSPACE_GRPC_ADDRESS: workspace:50052
+      MONGODB_SRV: "false"
+      MONGODB_HOST: mongo
+      MONGODB_PORT: "27017"
+      MONGODB_USERNAME: ""
+      MONGODB_PASSWORD: ""
+      MONGODB_AUTH_SOURCE: ""
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-3001}:3001"
     depends_on:
-      - identity
-      - workspace
+      identity:
+        condition: service_started
+      workspace:
+        condition: service_started
+
+volumes:
+  mongo_data:

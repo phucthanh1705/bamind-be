@@ -46,8 +46,12 @@ Send `Authorization: Bearer <access-token>` on every request. The gateway valida
 - `POST /api/v1/workspaces`: `{ "name": "Team", "goal": "Our goal", "description": "Optional" }`. The creator becomes owner.
 - `GET /api/v1/workspaces`: list at most 100 workspaces of the current member, most recently updated first.
 - `GET /api/v1/workspaces/:workspaceId`: get a workspace if the caller is a member.
+- `GET /api/v1/workspaces/:workspaceId/members`: list member IDs and roles; caller must be a member. Profile details are not available yet.
 - `PUT /api/v1/workspaces/:workspaceId`: replace name, goal, and description; owner only. Returns 404 for non-members and non-owners.
+- `POST /api/v1/workspaces/:workspaceId/invitations`: owner creates a single-use token, valid for 30 minutes; a new token revokes the previous one. Response: `{ "token": "...", "expiresAt": "..." }`.
+- `DELETE /api/v1/workspaces/:workspaceId/invitations`: owner revokes the current token.
+- `POST /api/v1/workspaces/invitations/accept`: authenticated user submits `{ "token": "..." }` to join as Member. Maximum workspace size is ten, including the Owner; invalid, used, expired and full links return `INVITATION_INVALID_OR_EXPIRED`.
 
 ## Limitations
 
-This initial slice is not production-ready. Cross-instance rate limiting, audit trail, membership management, invitation, notes, tasks, AI, realtime, TLS, health checks, deployment and database integration tests remain to be implemented. gRPC uses a shared credential but traffic is not encrypted: use localhost and add TLS and network isolation before deploying across hosts. Logout and password reset increment `tokenVersion`; this is enforced only when consumers call Identity `ValidateAccess`. Refresh rotation is single-session; concurrent refresh requests can cause one to fail. RBAC policy is defined but not yet fully wired into business endpoints.
+This initial slice is not production-ready. Cross-instance rate limiting, audit trail, membership management, notes, tasks, AI, realtime, TLS, health checks, deployment and database integration tests remain to be implemented. gRPC uses a shared credential but traffic is not encrypted: use localhost and add TLS and network isolation before deploying across hosts. Logout and password reset increment `tokenVersion`; this is enforced only when consumers call Identity `ValidateAccess`. Refresh rotation is single-session; concurrent refresh requests can cause one to fail. RBAC policy is defined but not yet fully wired into business endpoints.

@@ -3,6 +3,7 @@ import { InjectModel } from "@nestjs/mongoose";
 import { RpcException } from "@nestjs/microservices";
 import { status } from "@grpc/grpc-js";
 import { isValidObjectId, Model } from "mongoose";
+import { createHash, randomBytes } from "node:crypto";
 
 type Workspace = {
   _id: { toString(): string };
@@ -11,11 +12,492 @@ type Workspace = {
   description: string;
   members: { userId: string; role: string }[];
 };
+type Entity = {
+  _id: { toString(): string };
+  workspaceId: string;
+  version: number;
+  createdAt: Date;
+  updatedAt: Date;
+  [key: string]: unknown;
+};
+const invalid = (message: string) =>
+  new RpcException({ code: status.INVALID_ARGUMENT, message });
+const conflict = () =>
+  new RpcException({ code: status.ABORTED, message: "VERSION_CONFLICT" });
 @Injectable()
 export class WorkspaceService {
   constructor(
     @InjectModel("Workspace") private readonly workspaces: Model<Workspace>,
+    @InjectModel("Note")
+    private readonly notes: Model<Entity> = {} as Model<Entity>,
+    @InjectModel("Task")
+    private readonly tasks: Model<Entity> = {} as Model<Entity>,
   ) {}
+  private validIds(...ids: string[]) {
+    return ids.every((id) => isValidObjectId(id));
+  }
+  private validText(value: string, max: number, required = false) {
+    return (
+      typeof value === "string" &&
+      value.length <= max &&
+      (!required || Boolean(value.trim()))
+    );
+  }
+  private validPosition(value: number) {
+    return Number.isFinite(value) && Math.abs(value) <= 1_000_000;
+  }
+  private dueDate(value: string) {
+    if (!value) return null;
+    const date = new Date(value);
+    return Number.isNaN(date.valueOf()) ? undefined : date;
+  }
+  private async member(workspaceId: string, actorId: string) {
+    if (!this.validIds(workspaceId, actorId))
+      throw invalid("INVALID_WORKSPACE");
+    const workspace = await this.workspaces
+      .findOne({ _id: workspaceId, "members.userId": actorId })
+      .lean();
+    if (!workspace)
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "WORKSPACE_NOT_FOUND",
+      });
+    return workspace;
+  }
+  private async assignee(workspace: Workspace, assigneeId: string) {
+    if (
+      assigneeId &&
+      (!isValidObjectId(assigneeId) ||
+        !workspace.members.some((member) => member.userId === assigneeId))
+    )
+      throw invalid("INVALID_ASSIGNEE");
+  }
+  private noteReply(doc: Entity) {
+    return {
+      id: doc._id.toString(),
+      workspaceId: doc.workspaceId,
+      authorId: doc.authorId as string,
+      title: doc.title as string,
+      content: doc.content as string,
+      x: doc.x as number,
+      y: doc.y as number,
+      version: doc.version,
+      createdAt: doc.createdAt.toISOString(),
+      updatedAt: doc.updatedAt.toISOString(),
+    };
+  }
+  private taskReply(doc: Entity) {
+    return {
+      id: doc._id.toString(),
+      workspaceId: doc.workspaceId,
+      sourceNoteId: (doc.sourceNoteId as string) ?? "",
+      title: doc.title as string,
+      description: doc.description as string,
+      assigneeId: (doc.assigneeId as string) ?? "",
+      dueDate: doc.dueDate ? (doc.dueDate as Date).toISOString() : "",
+      status: doc.status as string,
+      version: doc.version,
+      createdAt: doc.createdAt.toISOString(),
+      updatedAt: doc.updatedAt.toISOString(),
+    };
+  }
+  async listNotes(input: { actorId: string; workspaceId: string }) {
+    await this.member(input.workspaceId, input.actorId);
+    const notes = await this.notes
+      .find({ workspaceId: input.workspaceId })
+      .sort({ updatedAt: -1 })
+      .limit(500)
+      .lean();
+    return { notes: notes.map((note) => this.noteReply(note)) };
+  }
+  async createNote(input: {
+    actorId: string;
+    workspaceId: string;
+    title: string;
+    content: string;
+    x: number;
+    y: number;
+  }) {
+    await this.member(input.workspaceId, input.actorId);
+    if (
+      !this.validText(input.title, 200, true) ||
+      !this.validText(input.content ?? "", 10000) ||
+      !this.validPosition(input.x) ||
+      !this.validPosition(input.y)
+    )
+      throw invalid("INVALID_NOTE");
+    const note = await this.notes.create({
+      workspaceId: input.workspaceId,
+      authorId: input.actorId,
+      title: input.title.trim(),
+      content: input.content.trim(),
+      x: input.x,
+      y: input.y,
+    });
+    return this.noteReply(note);
+  }
+  async updateNote(input: {
+    actorId: string;
+    workspaceId: string;
+    noteId: string;
+    title: string;
+    content: string;
+    x: number;
+    y: number;
+    expectedVersion: number;
+  }) {
+    await this.member(input.workspaceId, input.actorId);
+    if (
+      !this.validIds(input.noteId) ||
+      !Number.isInteger(input.expectedVersion) ||
+      input.expectedVersion < 1 ||
+      !this.validText(input.title, 200, true) ||
+      !this.validText(input.content ?? "", 10000) ||
+      !this.validPosition(input.x) ||
+      !this.validPosition(input.y)
+    )
+      throw invalid("INVALID_NOTE");
+    const note = await this.notes
+      .findOneAndUpdate(
+        {
+          _id: input.noteId,
+          workspaceId: input.workspaceId,
+          version: input.expectedVersion,
+        },
+        {
+          $set: {
+            title: input.title.trim(),
+            content: input.content.trim(),
+            x: input.x,
+            y: input.y,
+          },
+          $inc: { version: 1 },
+        },
+        { new: true },
+      )
+      .lean();
+    if (!note) {
+      const exists = await this.notes.exists({
+        _id: input.noteId,
+        workspaceId: input.workspaceId,
+      });
+      if (exists) throw conflict();
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "NOTE_NOT_FOUND",
+      });
+    }
+    return this.noteReply(note);
+  }
+  async deleteNote(input: {
+    actorId: string;
+    workspaceId: string;
+    entityId: string;
+    expectedVersion: number;
+  }) {
+    await this.member(input.workspaceId, input.actorId);
+    if (
+      !this.validIds(input.entityId) ||
+      !Number.isInteger(input.expectedVersion) ||
+      input.expectedVersion < 1
+    )
+      throw invalid("INVALID_NOTE");
+    const deleted = await this.notes
+      .findOneAndDelete({
+        _id: input.entityId,
+        workspaceId: input.workspaceId,
+        version: input.expectedVersion,
+      })
+      .lean();
+    if (!deleted) {
+      const exists = await this.notes.exists({
+        _id: input.entityId,
+        workspaceId: input.workspaceId,
+      });
+      if (exists) throw conflict();
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "NOTE_NOT_FOUND",
+      });
+    }
+    return { message: "NOTE_DELETED" };
+  }
+  async listTasks(input: { actorId: string; workspaceId: string }) {
+    await this.member(input.workspaceId, input.actorId);
+    const tasks = await this.tasks
+      .find({ workspaceId: input.workspaceId })
+      .sort({ dueDate: 1, updatedAt: -1 })
+      .limit(500)
+      .lean();
+    return { tasks: tasks.map((task) => this.taskReply(task)) };
+  }
+  private validTask(input: {
+    title: string;
+    description: string;
+    assigneeId: string;
+    dueDate: string;
+    status?: string;
+  }) {
+    const dueDate = this.dueDate(input.dueDate);
+    if (
+      !this.validText(input.title, 200, true) ||
+      !this.validText(input.description ?? "", 10000) ||
+      dueDate === undefined ||
+      (input.status !== undefined &&
+        !["todo", "in_progress", "done"].includes(input.status))
+    )
+      throw invalid("INVALID_TASK");
+    return dueDate;
+  }
+  async createTask(input: {
+    actorId: string;
+    workspaceId: string;
+    title: string;
+    description: string;
+    assigneeId: string;
+    dueDate: string;
+  }) {
+    const workspace = await this.member(input.workspaceId, input.actorId);
+    const dueDate = this.validTask(input);
+    await this.assignee(workspace, input.assigneeId);
+    const task = await this.tasks.create({
+      workspaceId: input.workspaceId,
+      title: input.title.trim(),
+      description: input.description.trim(),
+      assigneeId: input.assigneeId,
+      dueDate,
+      status: "todo",
+    });
+    return this.taskReply(task);
+  }
+  async updateTask(input: {
+    actorId: string;
+    workspaceId: string;
+    taskId: string;
+    title: string;
+    description: string;
+    assigneeId: string;
+    dueDate: string;
+    status: string;
+    expectedVersion: number;
+  }) {
+    const workspace = await this.member(input.workspaceId, input.actorId);
+    if (
+      !this.validIds(input.taskId) ||
+      !Number.isInteger(input.expectedVersion) ||
+      input.expectedVersion < 1
+    )
+      throw invalid("INVALID_TASK");
+    const dueDate = this.validTask(input);
+    await this.assignee(workspace, input.assigneeId);
+    const task = await this.tasks
+      .findOneAndUpdate(
+        {
+          _id: input.taskId,
+          workspaceId: input.workspaceId,
+          version: input.expectedVersion,
+        },
+        {
+          $set: {
+            title: input.title.trim(),
+            description: input.description.trim(),
+            assigneeId: input.assigneeId,
+            dueDate,
+            status: input.status,
+          },
+          $inc: { version: 1 },
+        },
+        { new: true },
+      )
+      .lean();
+    if (!task) {
+      const exists = await this.tasks.exists({
+        _id: input.taskId,
+        workspaceId: input.workspaceId,
+      });
+      if (exists) throw conflict();
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "TASK_NOT_FOUND",
+      });
+    }
+    return this.taskReply(task);
+  }
+  async deleteTask(input: {
+    actorId: string;
+    workspaceId: string;
+    entityId: string;
+    expectedVersion: number;
+  }) {
+    await this.member(input.workspaceId, input.actorId);
+    if (
+      !this.validIds(input.entityId) ||
+      !Number.isInteger(input.expectedVersion) ||
+      input.expectedVersion < 1
+    )
+      throw invalid("INVALID_TASK");
+    const deleted = await this.tasks
+      .findOneAndDelete({
+        _id: input.entityId,
+        workspaceId: input.workspaceId,
+        version: input.expectedVersion,
+      })
+      .lean();
+    if (!deleted) {
+      const exists = await this.tasks.exists({
+        _id: input.entityId,
+        workspaceId: input.workspaceId,
+      });
+      if (exists) throw conflict();
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "TASK_NOT_FOUND",
+      });
+    }
+    return { message: "TASK_DELETED" };
+  }
+  async convertNoteToTask(input: {
+    actorId: string;
+    workspaceId: string;
+    noteId: string;
+    title: string;
+    description: string;
+    assigneeId: string;
+    dueDate: string;
+  }) {
+    const workspace = await this.member(input.workspaceId, input.actorId);
+    if (!this.validIds(input.noteId)) throw invalid("INVALID_NOTE");
+    const dueDate = this.validTask(input);
+    await this.assignee(workspace, input.assigneeId);
+    const note = await this.notes
+      .findOne({ _id: input.noteId, workspaceId: input.workspaceId })
+      .lean();
+    if (!note)
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "NOTE_NOT_FOUND",
+      });
+    const task = await this.tasks.create({
+      workspaceId: input.workspaceId,
+      sourceNoteId: input.noteId,
+      title: input.title.trim(),
+      description: input.description.trim(),
+      assigneeId: input.assigneeId,
+      dueDate,
+      status: "todo",
+    });
+    return this.taskReply(task);
+  }
+  async listMembers(input: { actorId: string; workspaceId: string }) {
+    if (!isValidObjectId(input.actorId) || !isValidObjectId(input.workspaceId))
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "WORKSPACE_NOT_FOUND",
+      });
+    const doc = await this.workspaces
+      .findOne({ _id: input.workspaceId, "members.userId": input.actorId })
+      .select("members")
+      .lean();
+    if (!doc)
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "WORKSPACE_NOT_FOUND",
+      });
+    return {
+      members: doc.members.map((member) => ({
+        userId: member.userId,
+        role: member.role,
+      })),
+    };
+  }
+  async createInvitation(input: { actorId: string; workspaceId: string }) {
+    if (!isValidObjectId(input.actorId) || !isValidObjectId(input.workspaceId))
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "WORKSPACE_NOT_FOUND",
+      });
+    const token = randomBytes(32).toString("hex");
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+    const doc = await this.workspaces
+      .findOneAndUpdate(
+        {
+          _id: input.workspaceId,
+          members: { $elemMatch: { userId: input.actorId, role: "owner" } },
+        },
+        {
+          $set: {
+            invitationHash: createHash("sha256").update(token).digest("hex"),
+            invitationExpiresAt: expiresAt,
+          },
+        },
+        { new: true },
+      )
+      .lean();
+    if (!doc)
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "WORKSPACE_NOT_FOUND",
+      });
+    return { token, expiresAt: expiresAt.toISOString() };
+  }
+  async revokeInvitation(input: { actorId: string; workspaceId: string }) {
+    if (!isValidObjectId(input.actorId) || !isValidObjectId(input.workspaceId))
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "WORKSPACE_NOT_FOUND",
+      });
+    const doc = await this.workspaces
+      .findOneAndUpdate(
+        {
+          _id: input.workspaceId,
+          members: { $elemMatch: { userId: input.actorId, role: "owner" } },
+        },
+        { $unset: { invitationHash: 1, invitationExpiresAt: 1 } },
+      )
+      .lean();
+    if (!doc)
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "WORKSPACE_NOT_FOUND",
+      });
+    return { message: "INVITATION_REVOKED" };
+  }
+  async acceptInvitation(input: { actorId: string; token: string }) {
+    if (!isValidObjectId(input.actorId) || !/^[a-f0-9]{64}$/.test(input.token))
+      throw new RpcException({
+        code: status.INVALID_ARGUMENT,
+        message: "INVITATION_INVALID_OR_EXPIRED",
+      });
+    const doc = await this.workspaces
+      .findOneAndUpdate(
+        {
+          invitationHash: createHash("sha256")
+            .update(input.token)
+            .digest("hex"),
+          invitationExpiresAt: { $gt: new Date() },
+          "members.userId": { $ne: input.actorId },
+          "members.9": { $exists: false },
+        },
+        {
+          $push: { members: { userId: input.actorId, role: "member" } },
+          $unset: { invitationHash: 1, invitationExpiresAt: 1 },
+        },
+        { new: true },
+      )
+      .lean();
+    if (!doc)
+      throw new RpcException({
+        code: status.INVALID_ARGUMENT,
+        message: "INVITATION_INVALID_OR_EXPIRED",
+      });
+    return {
+      id: doc._id.toString(),
+      name: doc.name,
+      goal: doc.goal,
+      description: doc.description,
+      role: "member",
+    };
+  }
   async get(input: { actorId: string; workspaceId: string }) {
     if (!isValidObjectId(input.actorId) || !isValidObjectId(input.workspaceId))
       throw new RpcException({

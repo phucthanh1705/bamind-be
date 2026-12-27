@@ -5,6 +5,8 @@ export const WorkspaceSchema = new Schema(
     name: { type: String, required: true, maxlength: 100 },
     goal: { type: String, required: true, maxlength: 2000 },
     description: { type: String, default: "", maxlength: 4000 },
+    invitationHash: { type: String, select: false },
+    invitationExpiresAt: { type: Date, select: false },
     members: [
       {
         _id: false,
@@ -16,3 +18,38 @@ export const WorkspaceSchema = new Schema(
   { timestamps: true, versionKey: false },
 );
 WorkspaceSchema.index({ "members.userId": 1, updatedAt: -1 });
+WorkspaceSchema.index({ invitationHash: 1 }, { unique: true, sparse: true });
+
+export const NoteSchema = new Schema(
+  {
+    workspaceId: { type: String, required: true, index: true },
+    authorId: { type: String, required: true },
+    title: { type: String, required: true, maxlength: 200 },
+    content: { type: String, default: "", maxlength: 10000 },
+    x: { type: Number, required: true },
+    y: { type: Number, required: true },
+    version: { type: Number, required: true, default: 1 },
+  },
+  { timestamps: true, versionKey: false },
+);
+NoteSchema.index({ workspaceId: 1, updatedAt: -1 });
+
+export const TaskSchema = new Schema(
+  {
+    workspaceId: { type: String, required: true, index: true },
+    sourceNoteId: { type: String, default: "", index: true },
+    title: { type: String, required: true, maxlength: 200 },
+    description: { type: String, default: "", maxlength: 10000 },
+    assigneeId: { type: String, default: "", index: true },
+    dueDate: { type: Date, default: null, index: true },
+    status: {
+      type: String,
+      enum: ["todo", "in_progress", "done"],
+      default: "todo",
+      index: true,
+    },
+    version: { type: Number, required: true, default: 1 },
+  },
+  { timestamps: true, versionKey: false },
+);
+TaskSchema.index({ workspaceId: 1, status: 1, dueDate: 1 });

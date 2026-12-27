@@ -11,6 +11,7 @@ import {
   Headers,
   Get,
   Put,
+  Delete,
   Param,
   Res,
   ValidationPipe,
@@ -26,6 +27,10 @@ import {
   Length,
   Matches,
   MaxLength,
+  IsNumber,
+  IsInt,
+  Min,
+  IsIn,
 } from "class-validator";
 import { firstValueFrom, Observable, timeout } from "rxjs";
 import { status } from "@grpc/grpc-js";
@@ -57,6 +62,31 @@ class CreateWorkspaceDto {
   @IsString() @Length(1, 100) @Matches(/\S/) name!: string;
   @IsString() @Length(1, 2000) @Matches(/\S/) goal!: string;
   @IsOptional() @IsString() @MaxLength(4000) description?: string;
+}
+class InvitationDto {
+  @IsString() @Matches(/^[a-f0-9]{64}$/) token!: string;
+}
+class NoteDto {
+  @IsString() @Length(1, 200) @Matches(/\S/) title!: string;
+  @IsOptional() @IsString() @MaxLength(10000) content?: string;
+  @IsNumber() x!: number;
+  @IsNumber() y!: number;
+}
+class UpdateNoteDto extends NoteDto {
+  @IsInt() @Min(1) expectedVersion!: number;
+}
+class DeleteEntityDto {
+  @IsInt() @Min(1) expectedVersion!: number;
+}
+class TaskDto {
+  @IsString() @Length(1, 200) @Matches(/\S/) title!: string;
+  @IsOptional() @IsString() @MaxLength(10000) description?: string;
+  @IsOptional() @IsString() assigneeId?: string;
+  @IsOptional() @IsString() dueDate?: string;
+}
+class UpdateTaskDto extends TaskDto {
+  @IsString() @IsIn(["todo", "in_progress", "done"]) status!: string;
+  @IsInt() @Min(1) expectedVersion!: number;
 }
 type IdentityClient = {
   register(data: RegisterDto): Observable<unknown>;
@@ -212,6 +242,22 @@ class AuthController implements OnModuleInit {
 }
 
 type WorkspaceClient = {
+  listMembers(data: {
+    actorId: string;
+    workspaceId: string;
+  }): Observable<unknown>;
+  createInvitation(data: {
+    actorId: string;
+    workspaceId: string;
+  }): Observable<unknown>;
+  revokeInvitation(data: {
+    actorId: string;
+    workspaceId: string;
+  }): Observable<unknown>;
+  acceptInvitation(data: {
+    actorId: string;
+    token: string;
+  }): Observable<unknown>;
   getWorkspace(data: {
     actorId: string;
     workspaceId: string;
@@ -230,6 +276,21 @@ type WorkspaceClient = {
     description: string;
   }): Observable<unknown>;
   listWorkspaces(data: { actorId: string }): Observable<unknown>;
+  listNotes(data: {
+    actorId: string;
+    workspaceId: string;
+  }): Observable<unknown>;
+  createNote(data: Record<string, unknown>): Observable<unknown>;
+  updateNote(data: Record<string, unknown>): Observable<unknown>;
+  deleteNote(data: Record<string, unknown>): Observable<unknown>;
+  listTasks(data: {
+    actorId: string;
+    workspaceId: string;
+  }): Observable<unknown>;
+  createTask(data: Record<string, unknown>): Observable<unknown>;
+  updateTask(data: Record<string, unknown>): Observable<unknown>;
+  deleteTask(data: Record<string, unknown>): Observable<unknown>;
+  convertNoteToTask(data: Record<string, unknown>): Observable<unknown>;
 };
 @Controller("api/v1/workspaces")
 class WorkspaceController implements OnModuleInit {
@@ -263,6 +324,218 @@ class WorkspaceController implements OnModuleInit {
         throw new HttpException({ code: "INVALID_ACCESS_TOKEN" }, 401);
       throw new HttpException({ code: "SERVICE_UNAVAILABLE" }, 503);
     }
+  }
+  private async invitationCall(result: Observable<unknown>) {
+    try {
+      return await firstValueFrom(result.pipe(timeout(5000)));
+    } catch (error) {
+      const code = (error as { code?: number }).code;
+      if (code === status.NOT_FOUND)
+        throw new HttpException({ code: "WORKSPACE_NOT_FOUND" }, 404);
+      if (code === status.INVALID_ARGUMENT)
+        throw new HttpException({ code: "INVITATION_INVALID_OR_EXPIRED" }, 400);
+      throw new HttpException({ code: "SERVICE_UNAVAILABLE" }, 503);
+    }
+  }
+  private async entityCall(result: Observable<unknown>) {
+    try {
+      return await firstValueFrom(result.pipe(timeout(5000)));
+    } catch (error) {
+      const code = (error as { code?: number; details?: string }).code;
+      const detail = (error as { details?: string }).details;
+      if (code === status.NOT_FOUND)
+        throw new HttpException({ code: detail || "ENTITY_NOT_FOUND" }, 404);
+      if (code === status.ABORTED)
+        throw new HttpException({ code: "VERSION_CONFLICT" }, 409);
+      if (code === status.INVALID_ARGUMENT)
+        throw new HttpException({ code: detail || "INVALID_ENTITY" }, 400);
+      throw new HttpException({ code: "SERVICE_UNAVAILABLE" }, 503);
+    }
+  }
+  @Get(":workspaceId/notes") async listNotes(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+  ) {
+    return this.entityCall(
+      this.workspace.listNotes({
+        actorId: await this.actor(authorization),
+        workspaceId,
+      }),
+    );
+  }
+  @Post(":workspaceId/notes") async createNote(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Body() body: NoteDto,
+  ) {
+    return this.entityCall(
+      this.workspace.createNote({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        title: body.title,
+        content: body.content ?? "",
+        x: body.x,
+        y: body.y,
+      }),
+    );
+  }
+  @Put(":workspaceId/notes/:noteId") async updateNote(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Param("noteId") noteId: string,
+    @Body() body: UpdateNoteDto,
+  ) {
+    return this.entityCall(
+      this.workspace.updateNote({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        noteId,
+        title: body.title,
+        content: body.content ?? "",
+        x: body.x,
+        y: body.y,
+        expectedVersion: body.expectedVersion,
+      }),
+    );
+  }
+  @Delete(":workspaceId/notes/:noteId") async deleteNote(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Param("noteId") noteId: string,
+    @Body() body: DeleteEntityDto,
+  ) {
+    return this.entityCall(
+      this.workspace.deleteNote({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        entityId: noteId,
+        expectedVersion: body.expectedVersion,
+      }),
+    );
+  }
+  @Get(":workspaceId/tasks") async listTasks(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+  ) {
+    return this.entityCall(
+      this.workspace.listTasks({
+        actorId: await this.actor(authorization),
+        workspaceId,
+      }),
+    );
+  }
+  @Post(":workspaceId/tasks") async createTask(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Body() body: TaskDto,
+  ) {
+    return this.entityCall(
+      this.workspace.createTask({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        title: body.title,
+        description: body.description ?? "",
+        assigneeId: body.assigneeId ?? "",
+        dueDate: body.dueDate ?? "",
+      }),
+    );
+  }
+  @Put(":workspaceId/tasks/:taskId") async updateTask(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Param("taskId") taskId: string,
+    @Body() body: UpdateTaskDto,
+  ) {
+    return this.entityCall(
+      this.workspace.updateTask({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        taskId,
+        title: body.title,
+        description: body.description ?? "",
+        assigneeId: body.assigneeId ?? "",
+        dueDate: body.dueDate ?? "",
+        status: body.status,
+        expectedVersion: body.expectedVersion,
+      }),
+    );
+  }
+  @Delete(":workspaceId/tasks/:taskId") async deleteTask(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Param("taskId") taskId: string,
+    @Body() body: DeleteEntityDto,
+  ) {
+    return this.entityCall(
+      this.workspace.deleteTask({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        entityId: taskId,
+        expectedVersion: body.expectedVersion,
+      }),
+    );
+  }
+  @Post(":workspaceId/notes/:noteId/convert-to-task") async convertNoteToTask(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Param("noteId") noteId: string,
+    @Body() body: TaskDto,
+  ) {
+    return this.entityCall(
+      this.workspace.convertNoteToTask({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        noteId,
+        title: body.title,
+        description: body.description ?? "",
+        assigneeId: body.assigneeId ?? "",
+        dueDate: body.dueDate ?? "",
+      }),
+    );
+  }
+  @Get(":workspaceId/members") async listMembers(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+  ) {
+    return this.invitationCall(
+      this.workspace.listMembers({
+        actorId: await this.actor(authorization),
+        workspaceId,
+      }),
+    );
+  }
+  @Post("invitations/accept") async acceptInvitation(
+    @Headers("authorization") authorization: string | undefined,
+    @Body() body: InvitationDto,
+  ) {
+    return this.invitationCall(
+      this.workspace.acceptInvitation({
+        actorId: await this.actor(authorization),
+        token: body.token,
+      }),
+    );
+  }
+  @Post(":workspaceId/invitations") async createInvitation(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+  ) {
+    return this.invitationCall(
+      this.workspace.createInvitation({
+        actorId: await this.actor(authorization),
+        workspaceId,
+      }),
+    );
+  }
+  @Delete(":workspaceId/invitations") async revokeInvitation(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+  ) {
+    return this.invitationCall(
+      this.workspace.revokeInvitation({
+        actorId: await this.actor(authorization),
+        workspaceId,
+      }),
+    );
   }
   @Post() async create(
     @Headers("authorization") authorization: string | undefined,

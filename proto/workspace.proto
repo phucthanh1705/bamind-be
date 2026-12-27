@@ -5,10 +5,38 @@ service WorkspaceService {
   rpc ListWorkspaces (ActorRequest) returns (WorkspaceListReply);
   rpc GetWorkspace (WorkspaceRequest) returns (WorkspaceReply);
   rpc UpdateWorkspace (UpdateWorkspaceRequest) returns (WorkspaceReply);
+  rpc CreateInvitation (WorkspaceRequest) returns (InvitationReply);
+  rpc RevokeInvitation (WorkspaceRequest) returns (WorkspaceMessage);
+  rpc AcceptInvitation (AcceptInvitationRequest) returns (WorkspaceReply);
+  rpc ListMembers (WorkspaceRequest) returns (MembersReply);
+  rpc ListNotes (WorkspaceRequest) returns (NotesReply);
+  rpc CreateNote (CreateNoteRequest) returns (NoteReply);
+  rpc UpdateNote (UpdateNoteRequest) returns (NoteReply);
+  rpc DeleteNote (DeleteEntityRequest) returns (WorkspaceMessage);
+  rpc ListTasks (WorkspaceRequest) returns (TasksReply);
+  rpc CreateTask (CreateTaskRequest) returns (TaskReply);
+  rpc UpdateTask (UpdateTaskRequest) returns (TaskReply);
+  rpc DeleteTask (DeleteEntityRequest) returns (WorkspaceMessage);
+  rpc ConvertNoteToTask (ConvertNoteToTaskRequest) returns (TaskReply);
 }
+message MemberReply { string userId = 1; string role = 2; }
+message MembersReply { repeated MemberReply members = 1; }
+message InvitationReply { string token = 1; string expiresAt = 2; }
+message AcceptInvitationRequest { string actorId = 1; string token = 2; }
+message WorkspaceMessage { string message = 1; }
 message WorkspaceRequest { string actorId = 1; string workspaceId = 2; }
 message UpdateWorkspaceRequest { string actorId = 1; string workspaceId = 2; string name = 3; string goal = 4; string description = 5; }
 message ActorRequest { string actorId = 1; }
 message CreateWorkspaceRequest { string actorId = 1; string name = 2; string goal = 3; string description = 4; }
 message WorkspaceReply { string id = 1; string name = 2; string goal = 3; string description = 4; string role = 5; }
 message WorkspaceListReply { repeated WorkspaceReply workspaces = 1; }
+message NoteReply { string id = 1; string workspaceId = 2; string authorId = 3; string title = 4; string content = 5; double x = 6; double y = 7; int32 version = 8; string createdAt = 9; string updatedAt = 10; }
+message NotesReply { repeated NoteReply notes = 1; }
+message CreateNoteRequest { string actorId = 1; string workspaceId = 2; string title = 3; string content = 4; double x = 5; double y = 6; }
+message UpdateNoteRequest { string actorId = 1; string workspaceId = 2; string noteId = 3; string title = 4; string content = 5; double x = 6; double y = 7; int32 expectedVersion = 8; }
+message DeleteEntityRequest { string actorId = 1; string workspaceId = 2; string entityId = 3; int32 expectedVersion = 4; }
+message TaskReply { string id = 1; string workspaceId = 2; string sourceNoteId = 3; string title = 4; string description = 5; string assigneeId = 6; string dueDate = 7; string status = 8; int32 version = 9; string createdAt = 10; string updatedAt = 11; }
+message TasksReply { repeated TaskReply tasks = 1; }
+message CreateTaskRequest { string actorId = 1; string workspaceId = 2; string title = 3; string description = 4; string assigneeId = 5; string dueDate = 6; }
+message UpdateTaskRequest { string actorId = 1; string workspaceId = 2; string taskId = 3; string title = 4; string description = 5; string assigneeId = 6; string dueDate = 7; string status = 8; int32 expectedVersion = 9; }
+message ConvertNoteToTaskRequest { string actorId = 1; string workspaceId = 2; string noteId = 3; string title = 4; string description = 5; string assigneeId = 6; string dueDate = 7; }

@@ -6,6 +6,30 @@ import { WorkspaceService } from "./workspace.service";
 @UseGuards(GrpcAuthGuard)
 export class WorkspaceController {
   constructor(private readonly service: WorkspaceService) {}
+  @GrpcMethod("WorkspaceService", "ListMembers") listMembers(data: {
+    actorId: string;
+    workspaceId: string;
+  }) {
+    return this.service.listMembers(data);
+  }
+  @GrpcMethod("WorkspaceService", "CreateInvitation") createInvitation(data: {
+    actorId: string;
+    workspaceId: string;
+  }) {
+    return this.service.createInvitation(data);
+  }
+  @GrpcMethod("WorkspaceService", "RevokeInvitation") revokeInvitation(data: {
+    actorId: string;
+    workspaceId: string;
+  }) {
+    return this.service.revokeInvitation(data);
+  }
+  @GrpcMethod("WorkspaceService", "AcceptInvitation") acceptInvitation(data: {
+    actorId: string;
+    token: string;
+  }) {
+    return this.service.acceptInvitation(data);
+  }
   @GrpcMethod("WorkspaceService", "GetWorkspace") get(data: {
     actorId: string;
     workspaceId: string;
@@ -33,5 +57,52 @@ export class WorkspaceController {
     actorId: string;
   }) {
     return this.service.list(data);
+  }
+  @GrpcMethod("WorkspaceService", "ListNotes") listNotes(data: {
+    actorId: string;
+    workspaceId: string;
+  }) {
+    return this.service.listNotes(data);
+  }
+  @GrpcMethod("WorkspaceService", "CreateNote") createNote(
+    data: Parameters<WorkspaceService["createNote"]>[0],
+  ) {
+    return this.service.createNote(data);
+  }
+  @GrpcMethod("WorkspaceService", "UpdateNote") updateNote(
+    data: Parameters<WorkspaceService["updateNote"]>[0],
+  ) {
+    return this.service.updateNote(data);
+  }
+  @GrpcMethod("WorkspaceService", "DeleteNote") deleteNote(
+    data: Parameters<WorkspaceService["deleteNote"]>[0],
+  ) {
+    return this.service.deleteNote(data);
+  }
+  @GrpcMethod("WorkspaceService", "ListTasks") listTasks(data: {
+    actorId: string;
+    workspaceId: string;
+  }) {
+    return this.service.listTasks(data);
+  }
+  @GrpcMethod("WorkspaceService", "CreateTask") createTask(
+    data: Parameters<WorkspaceService["createTask"]>[0],
+  ) {
+    return this.service.createTask(data);
+  }
+  @GrpcMethod("WorkspaceService", "UpdateTask") updateTask(
+    data: Parameters<WorkspaceService["updateTask"]>[0],
+  ) {
+    return this.service.updateTask(data);
+  }
+  @GrpcMethod("WorkspaceService", "DeleteTask") deleteTask(
+    data: Parameters<WorkspaceService["deleteTask"]>[0],
+  ) {
+    return this.service.deleteTask(data);
+  }
+  @GrpcMethod("WorkspaceService", "ConvertNoteToTask") convertNoteToTask(
+    data: Parameters<WorkspaceService["convertNoteToTask"]>[0],
+  ) {
+    return this.service.convertNoteToTask(data);
   }
 }

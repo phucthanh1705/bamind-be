@@ -7,13 +7,17 @@ import { join } from "node:path";
 import { mongoUri } from "../../../libs/shared/config";
 import { WorkspaceController } from "./workspace.controller";
 import { WorkspaceService } from "./workspace.service";
-import { WorkspaceSchema } from "./workspace.schema";
+import { NoteSchema, TaskSchema, WorkspaceSchema } from "./workspace.schema";
 import { internalSecret } from "../../../libs/shared/grpc-auth";
 
 @Module({
   imports: [
     MongooseModule.forRoot(mongoUri("WORKSPACE_DB_NAME")),
-    MongooseModule.forFeature([{ name: "Workspace", schema: WorkspaceSchema }]),
+    MongooseModule.forFeature([
+      { name: "Workspace", schema: WorkspaceSchema },
+      { name: "Note", schema: NoteSchema },
+      { name: "Task", schema: TaskSchema },
+    ]),
   ],
   controllers: [WorkspaceController],
   providers: [WorkspaceService],
