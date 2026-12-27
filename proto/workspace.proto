@@ -1,0 +1,14 @@
+syntax = "proto3";
+package workspace;
+service WorkspaceService {
+  rpc CreateWorkspace (CreateWorkspaceRequest) returns (WorkspaceReply);
+  rpc ListWorkspaces (ActorRequest) returns (WorkspaceListReply);
+  rpc GetWorkspace (WorkspaceRequest) returns (WorkspaceReply);
+  rpc UpdateWorkspace (UpdateWorkspaceRequest) returns (WorkspaceReply);
+}
+message WorkspaceRequest { string actorId = 1; string workspaceId = 2; }
+message UpdateWorkspaceRequest { string actorId = 1; string workspaceId = 2; string name = 3; string goal = 4; string description = 5; }
+message ActorRequest { string actorId = 1; }
+message CreateWorkspaceRequest { string actorId = 1; string name = 2; string goal = 3; string description = 4; }
+message WorkspaceReply { string id = 1; string name = 2; string goal = 3; string description = 4; string role = 5; }
+message WorkspaceListReply { repeated WorkspaceReply workspaces = 1; }

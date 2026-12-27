@@ -1,5 +1,53 @@
 # Bamind Backend
 
-NestJS and TypeScript foundation. MongoDB, realtime, AI and business modules will be added later.
+NestJS microservice monorepo using Bun. `apps/api-gateway`, `apps/identity-service` and `apps/workspace-service` run as separate processes; the gateway calls the services through gRPC. Shared code is in `libs/shared` and contracts are in `proto`. AI Service is not implemented yet.
 
-Requires Node.js 20 or newer and npm. Run `npm ci` then `npm run dev` (port 3001). Checks: `npm run lint`, `npm run typecheck`, `npm run format:check`, `npm run build`.
+## Run backend in Docker
+
+Install Docker Desktop and configure `.env` as described below, including the Atlas connection and SMTP credentials. The existing Atlas database remains external; Docker does not create or delete it. Run `make docker-up` to build and start the three containers (`gateway-local`, `identity-local`, and `workspace-local`), `make docker-logs` to follow logs, and `make docker-down` to stop and remove the containers and their network. Only the gateway port is published, on `127.0.0.1:3001` by default; the gRPC ports stay inside the Compose network. Stop any existing host process on the gateway port before starting Docker. Run the frontend separately with `yarn dev`. Fixed container names mean only one copy of this Compose stack can run on the same Docker host at a time.
+
+Compose supplies the internal gRPC addresses and bind addresses; leave the local `.env` settings in place for non-Docker commands. `depends_on` controls startup order, not database readiness; a short period of service unavailability is possible during startup. If `MONGODB_HOST=127.0.0.1` points to MongoDB on your Mac, use `host.docker.internal` instead for Docker Desktop; Atlas hosts work unchanged. Configuration is supplied via `env_file` and excluded from the image build, but container environment variables remain visible to users with Docker access. The shared gRPC secret is not encrypted in transit; this setup is for local development, not production deployment.
+
+## Setup
+
+1. Install Bun and MongoDB. Copy `.env.example` to `.env` and fill in the empty values; never commit `.env`.
+2. Set `MONGODB_HOST`, credentials, and connection options. For Atlas set `MONGODB_SRV=true`, leave `MONGODB_PORT` empty, and use the Atlas hostname without a scheme or path. Set `MONGODB_AUTH_SOURCE=admin` if required by your Atlas user; credentials are URL-encoded automatically. For local MongoDB set `MONGODB_SRV=false`, host to `127.0.0.1` and port to `27017`.
+3. Set `JWT_ACCESS_SECRET` to a random secret of at least 32 characters.
+   Set `INTERNAL_GRPC_SECRET` to a different random secret of at least 32 characters shared by the gateway and services.
+4. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, and `EMAIL_FROM` from your email provider. Set `APP_WEB_URL` to the frontend origin. Verification links point to `/verify-email?token=...`.
+5. Set `AUTH_DB_NAME` and `WORKSPACE_DB_NAME` to distinct databases. The current Identity service owns both user and authentication data in `AUTH_DB_NAME`; `USER_DB_NAME` is reserved and is not used until a separate user service is implemented. There is no shared `MONGODB_DATABASE`: each service selects its own database.
+6. Run `make install`, then `make run-all` to build once and run Identity, Workspace, and Gateway together. Press Ctrl+C to stop them. Alternatively, run `make identity`, `make workspace` and `make gateway` in separate terminals. Bun automatically loads `.env`. gRPC binds to localhost by default; do not expose it publicly.
+
+## Auth API
+
+Endpoints are under `/api/v1/auth`, accept JSON, and return HTTP 201 on success.
+
+- `POST /register`: `{ "name": "Example", "email": "user@example.com", "password": "at-least-8-characters" }`. Sends a 24-hour single-use verification link.
+- `POST /verify-email`: `{ "token": "..." }`. The frontend submits the token from the verification link.
+- `POST /login`: `{ "email": "user@example.com", "password": "..." }`. Only verified accounts receive a 15-minute bearer access token.
+- Login also sets a 7-day `HttpOnly`, `SameSite=Strict` refresh cookie. `POST /refresh` consumes and rotates it and returns a new access token. Only the most recently logged-in refresh session per account is retained. Set `COOKIE_SECURE=true` when using HTTPS; the browser must send credentials and the frontend origin must match `APP_WEB_URL`.
+- `POST /resend-verification`: `{ "email": "user@example.com" }`. Responds generically for eligible and unknown accounts.
+- `POST /forgot-password`: `{ "email": "user@example.com" }`. Sends eligible accounts a 30-minute password reset link to `/reset-password?token=...`.
+- `POST /reset-password`: `{ "token": "...", "password": "new-password" }`. The token is single-use.
+- `POST /logout`: send `Authorization: Bearer <access-token>`. It invalidates all tokens for the account; consumers must validate each token with the Identity gRPC `ValidateAccess` method for revocation to take effect.
+
+Error codes include `EMAIL_ALREADY_REGISTERED`, `EMAIL_DELIVERY_FAILED`, `VERIFICATION_TOKEN_INVALID_OR_EXPIRED`, `INVALID_CREDENTIALS`, `EMAIL_NOT_VERIFIED`, and `SERVICE_UNAVAILABLE`. Invalid requests return HTTP 400. Rate limiting is per gateway process.
+
+Run `make lint`, `make typecheck`, `make test`, `make build`, and `make format-check` for local checks.
+
+## Development-only verified user
+
+Point the configuration at a development database and run `NODE_ENV=development ALLOW_DEV_USER_SEED=true make seed-dev-user`. This creates verified test accounts `admin@gmail.com` / `Admin123` (system admin) and `user@gmail.com` / `User1234` (regular user) without sending email. Existing users are not changed. Workspace Owner/Member roles are assigned per workspace, not by this seed. These public passwords are for isolated development only; never use this seed against production. The environment flags are safeguards, not proof that a database is non-production: verify the target yourself.
+
+## Workspace API
+
+Send `Authorization: Bearer <access-token>` on every request. The gateway validates the token with Identity before calling Workspace; the client must not supply an actor id.
+
+- `POST /api/v1/workspaces`: `{ "name": "Team", "goal": "Our goal", "description": "Optional" }`. The creator becomes owner.
+- `GET /api/v1/workspaces`: list at most 100 workspaces of the current member, most recently updated first.
+- `GET /api/v1/workspaces/:workspaceId`: get a workspace if the caller is a member.
+- `PUT /api/v1/workspaces/:workspaceId`: replace name, goal, and description; owner only. Returns 404 for non-members and non-owners.
+
+## Limitations
+
+This initial slice is not production-ready. Cross-instance rate limiting, audit trail, membership management, invitation, notes, tasks, AI, realtime, TLS, health checks, deployment and database integration tests remain to be implemented. gRPC uses a shared credential but traffic is not encrypted: use localhost and add TLS and network isolation before deploying across hosts. Logout and password reset increment `tokenVersion`; this is enforced only when consumers call Identity `ValidateAccess`. Refresh rotation is single-session; concurrent refresh requests can cause one to fail. RBAC policy is defined but not yet fully wired into business endpoints.

@@ -1,0 +1,22 @@
+syntax = "proto3";
+package identity;
+service IdentityService {
+  rpc Register (RegisterRequest) returns (MessageReply);
+  rpc VerifyEmail (TokenRequest) returns (MessageReply);
+  rpc Login (LoginRequest) returns (LoginReply);
+  rpc ResendVerification (EmailRequest) returns (MessageReply);
+  rpc ForgotPassword (EmailRequest) returns (MessageReply);
+  rpc ResetPassword (ResetPasswordRequest) returns (MessageReply);
+  rpc ValidateAccess (AccessRequest) returns (PrincipalReply);
+  rpc Logout (AccessRequest) returns (MessageReply);
+  rpc Refresh (TokenRequest) returns (LoginReply);
+}
+message AccessRequest { string accessToken = 1; }
+message PrincipalReply { string userId = 1; repeated string roles = 2; }
+message EmailRequest { string email = 1; }
+message ResetPasswordRequest { string token = 1; string password = 2; }
+message RegisterRequest { string name = 1; string email = 2; string password = 3; }
+message LoginRequest { string email = 1; string password = 2; }
+message TokenRequest { string token = 1; }
+message MessageReply { string message = 1; }
+message LoginReply { string accessToken = 1; string tokenType = 2; int32 expiresIn = 3; string refreshToken = 4; }

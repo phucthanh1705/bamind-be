@@ -1,0 +1,36 @@
+name: bamind-be
+
+x-service: &service
+  image: bamind-be:local
+  build:
+    context: .
+  env_file:
+    - .env
+  restart: unless-stopped
+
+services:
+  identity:
+    <<: *service
+    container_name: identity-local
+    command: ["bun", "dist/apps/identity-service/src/main.js"]
+    environment:
+      IDENTITY_GRPC_BIND: 0.0.0.0:50051
+  workspace:
+    <<: *service
+    container_name: workspace-local
+    command: ["bun", "dist/apps/workspace-service/src/main.js"]
+    environment:
+      WORKSPACE_GRPC_BIND: 0.0.0.0:50052
+  gateway:
+    <<: *service
+    container_name: gateway-local
+    command: ["bun", "dist/apps/api-gateway/src/main.js"]
+    environment:
+      GATEWAY_PORT: "3001"
+      IDENTITY_GRPC_ADDRESS: identity:50051
+      WORKSPACE_GRPC_ADDRESS: workspace:50052
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-3001}:3001"
+    depends_on:
+      - identity
+      - workspace
