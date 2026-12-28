@@ -5,7 +5,7 @@ import { RpcException } from "@nestjs/microservices";
 import { status } from "@grpc/grpc-js";
 import { Model } from "mongoose";
 import { isValidObjectId } from "mongoose";
-import { createTransport, Transporter } from "nodemailer";
+import { EmailSender } from "./email-sender";
 import { hashPassword, newToken, tokenHash, verifyPassword } from "./crypto";
 import { required } from "../../../libs/shared/config";
 
@@ -24,7 +24,7 @@ const fail = (code: number, message: string): never => {
 
 @Injectable()
 export class IdentityService implements OnModuleInit {
-  private mail!: Transporter;
+  private mail!: EmailSender;
   constructor(
     @InjectModel("User") private readonly users: Model<User>,
     private readonly jwt: JwtService,
@@ -35,12 +35,7 @@ export class IdentityService implements OnModuleInit {
       throw new Error("JWT_ACCESS_SECRET must be at least 32 characters");
     required("EMAIL_FROM");
     required("APP_WEB_URL");
-    this.mail = createTransport({
-      host: required("SMTP_HOST"),
-      port: Number(required("SMTP_PORT")),
-      secure: process.env.SMTP_SECURE === "true",
-      auth: { user: required("SMTP_USER"), pass: required("SMTP_PASSWORD") },
-    });
+    this.mail = new EmailSender(required("RESEND_API_KEY"));
   }
   async register(input: { name: string; email: string; password: string }) {
     const email = input.email.trim().toLowerCase();

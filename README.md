@@ -20,6 +20,8 @@ Compose supplies the internal gRPC addresses and bind addresses; leave the local
 
 ## Auth API
 
+Transactional email (registration verification, resend verification, and password reset) uses the Resend HTTPS API. Set `RESEND_API_KEY` and `EMAIL_FROM` (an address on a verified Resend domain). `APP_WEB_URL` determines verification/reset link destinations. SMTP variables are no longer used. Missing email configuration prevents Identity startup; delivery failures keep the existing `EMAIL_DELIVERY_FAILED` API behavior. Configure and verify your sender at https://resend.com/docs/dashboard/domains/introduction. Provider acceptance does not guarantee inbox delivery.
+
 Endpoints are under `/api/v1/auth`, accept JSON, and return HTTP 201 on success.
 
 - `POST /register`: `{ "name": "Example", "email": "user@example.com", "password": "at-least-8-characters" }`. Sends a 24-hour single-use verification link.
