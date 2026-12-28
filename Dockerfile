@@ -13,5 +13,6 @@ ENV NODE_ENV=production
 COPY --from=build --chown=bun:bun /app/node_modules ./node_modules
 COPY --from=build --chown=bun:bun /app/dist ./dist
 COPY --chown=bun:bun proto ./proto
+COPY --chown=bun:bun scripts ./scripts
 USER bun
-CMD ["bun", "dist/apps/api-gateway/src/main.js"]
+CMD ["bun", "scripts/run-services.mjs"]
