@@ -4,12 +4,15 @@ import { RpcException } from "@nestjs/microservices";
 import { status } from "@grpc/grpc-js";
 import { isValidObjectId, Model } from "mongoose";
 import { createHash, randomBytes } from "node:crypto";
+import { validCanvasLayout } from "./canvas-layout";
 
 type Workspace = {
   _id: { toString(): string };
   name: string;
   goal: string;
   description: string;
+  canvasLayout?: string;
+  canvasVersion?: number;
   members: { userId: string; role: string }[];
 };
 type Entity = {
@@ -32,6 +35,8 @@ export class WorkspaceService {
     private readonly notes: Model<Entity> = {} as Model<Entity>,
     @InjectModel("Task")
     private readonly tasks: Model<Entity> = {} as Model<Entity>,
+    @InjectModel("Attachment")
+    private readonly attachments: Model<Entity> = {} as Model<Entity>,
   ) {}
   private validIds(...ids: string[]) {
     return ids.every((id) => isValidObjectId(id));
@@ -71,6 +76,178 @@ export class WorkspaceService {
         !workspace.members.some((member) => member.userId === assigneeId))
     )
       throw invalid("INVALID_ASSIGNEE");
+  }
+  private async attachmentNote(input: {
+    actorId: string;
+    workspaceId: string;
+    noteId: string;
+  }) {
+    await this.member(input.workspaceId, input.actorId);
+    if (!this.validIds(input.noteId)) throw invalid("INVALID_NOTE");
+    if (
+      !(await this.notes.exists({
+        _id: input.noteId,
+        workspaceId: input.workspaceId,
+      }))
+    )
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "NOTE_NOT_FOUND",
+      });
+  }
+  private attachmentReply(doc: Entity) {
+    const raw = doc.data as Buffer | { buffer: Buffer };
+    const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer);
+    const mimeType = doc.mimeType as string;
+    return {
+      id: doc._id.toString(),
+      name: doc.name as string,
+      mimeType,
+      sizeBytes: data.length,
+      kind: mimeType.startsWith("image/") ? "image" : "document",
+      dataUrl: `data:${mimeType};base64,${data.toString("base64")}`,
+      addedAt: doc.createdAt.toISOString(),
+    };
+  }
+  async listAttachments(input: {
+    actorId: string;
+    workspaceId: string;
+    noteId: string;
+  }) {
+    await this.attachmentNote(input);
+    const attachments = await this.attachments
+      .find({ workspaceId: input.workspaceId, noteId: input.noteId })
+      .sort({ createdAt: 1 })
+      .limit(3)
+      .lean();
+    return {
+      attachments: attachments.map((item) => this.attachmentReply(item)),
+    };
+  }
+  async createAttachment(input: {
+    actorId: string;
+    workspaceId: string;
+    noteId: string;
+    name: string;
+    mimeType: string;
+    data: string;
+  }) {
+    await this.attachmentNote(input);
+    if (
+      !this.validText(input.name, 255, true) ||
+      ![
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "application/pdf",
+        "text/plain",
+      ].includes(input.mimeType) ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+        input.data,
+      ) ||
+      input.data.length > 700000
+    )
+      throw invalid("INVALID_ATTACHMENT");
+    const data = Buffer.from(input.data, "base64");
+    if (!data.length || data.length > 512000)
+      throw invalid("INVALID_ATTACHMENT");
+    const validMime =
+      input.mimeType === "image/png"
+        ? data.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+        : input.mimeType === "image/jpeg"
+          ? data.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))
+          : input.mimeType === "image/gif"
+            ? /^GIF8[79]a$/.test(data.subarray(0, 6).toString("ascii"))
+            : input.mimeType === "image/webp"
+              ? data.subarray(0, 4).toString("ascii") === "RIFF" &&
+                data.subarray(8, 12).toString("ascii") === "WEBP"
+              : input.mimeType === "application/pdf"
+                ? data.subarray(0, 5).toString("ascii") === "%PDF-"
+                : !data.includes(0);
+    if (!validMime) throw invalid("INVALID_ATTACHMENT");
+    for (let slot = 0; slot < 3; slot++) {
+      try {
+        const doc = await this.attachments.create({
+          workspaceId: input.workspaceId,
+          noteId: input.noteId,
+          name: input.name.trim(),
+          mimeType: input.mimeType,
+          data,
+          slot,
+        });
+        return this.attachmentReply(doc);
+      } catch (error) {
+        if ((error as { code?: number }).code !== 11000) throw error;
+      }
+    }
+    throw invalid("ATTACHMENT_LIMIT_REACHED");
+  }
+  async deleteAttachment(input: {
+    actorId: string;
+    workspaceId: string;
+    noteId: string;
+    attachmentId: string;
+  }) {
+    await this.attachmentNote(input);
+    if (!this.validIds(input.attachmentId)) throw invalid("INVALID_ATTACHMENT");
+    const doc = await this.attachments
+      .findOneAndDelete({
+        _id: input.attachmentId,
+        workspaceId: input.workspaceId,
+        noteId: input.noteId,
+      })
+      .lean();
+    if (!doc)
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "ATTACHMENT_NOT_FOUND",
+      });
+    return { message: "ATTACHMENT_DELETED" };
+  }
+  async getCanvasLayout(input: { actorId: string; workspaceId: string }) {
+    const workspace = await this.member(input.workspaceId, input.actorId);
+    return {
+      layout: workspace.canvasLayout || "",
+      version: workspace.canvasVersion || 0,
+    };
+  }
+  async putCanvasLayout(input: {
+    actorId: string;
+    workspaceId: string;
+    layout: string;
+    expectedVersion: number;
+  }) {
+    await this.member(input.workspaceId, input.actorId);
+    if (
+      !Number.isInteger(input.expectedVersion) ||
+      input.expectedVersion < 0 ||
+      typeof input.layout !== "string" ||
+      Buffer.byteLength(input.layout) > 80000
+    )
+      throw invalid("INVALID_CANVAS_LAYOUT");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(input.layout);
+    } catch {
+      throw invalid("INVALID_CANVAS_LAYOUT");
+    }
+    if (!validCanvasLayout(parsed)) throw invalid("INVALID_CANVAS_LAYOUT");
+    const versionFilter =
+      input.expectedVersion === 0 ? { $in: [0, null] } : input.expectedVersion;
+    const doc = await this.workspaces
+      .findOneAndUpdate(
+        {
+          _id: input.workspaceId,
+          "members.userId": input.actorId,
+          canvasVersion: versionFilter,
+        },
+        { $set: { canvasLayout: input.layout }, $inc: { canvasVersion: 1 } },
+        { new: true },
+      )
+      .lean();
+    if (!doc) throw conflict();
+    return { layout: doc.canvasLayout || "", version: doc.canvasVersion || 0 };
   }
   private noteReply(doc: Entity) {
     return {
@@ -220,6 +397,10 @@ export class WorkspaceService {
         message: "NOTE_NOT_FOUND",
       });
     }
+    await this.attachments.deleteMany({
+      workspaceId: input.workspaceId,
+      noteId: input.entityId,
+    });
     return { message: "NOTE_DELETED" };
   }
   async listTasks(input: { actorId: string; workspaceId: string }) {

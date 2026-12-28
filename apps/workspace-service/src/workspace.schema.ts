@@ -5,6 +5,8 @@ export const WorkspaceSchema = new Schema(
     name: { type: String, required: true, maxlength: 100 },
     goal: { type: String, required: true, maxlength: 2000 },
     description: { type: String, default: "", maxlength: 4000 },
+    canvasLayout: { type: String, default: "" },
+    canvasVersion: { type: Number, default: 0 },
     invitationHash: { type: String, select: false },
     invitationExpiresAt: { type: Date, select: false },
     members: [
@@ -53,3 +55,20 @@ export const TaskSchema = new Schema(
   { timestamps: true, versionKey: false },
 );
 TaskSchema.index({ workspaceId: 1, status: 1, dueDate: 1 });
+
+export const AttachmentSchema = new Schema(
+  {
+    workspaceId: { type: String, required: true },
+    noteId: { type: String, required: true },
+    name: { type: String, required: true, maxlength: 255 },
+    mimeType: { type: String, required: true },
+    slot: { type: Number, required: true, min: 0, max: 2 },
+    data: { type: Buffer, required: true },
+  },
+  { timestamps: true, versionKey: false },
+);
+AttachmentSchema.index({ workspaceId: 1, noteId: 1, createdAt: 1 });
+AttachmentSchema.index(
+  { workspaceId: 1, noteId: 1, slot: 1 },
+  { unique: true },
+);

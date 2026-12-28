@@ -41,6 +41,14 @@ Point the configuration at a development database and run `NODE_ENV=development 
 
 ## Workspace API
 
+Canvas layout endpoints require a workspace member bearer token. `GET /api/v1/workspaces/:workspaceId/canvas/layout` returns `{ layout, version }`, where `layout` is a JSON string (empty for a new workspace) and version starts at 0. `PUT` accepts `{ layout, expectedVersion }` and returns the updated pair; stale versions return `409 VERSION_CONFLICT`. The layout contains goal position, node metadata, connectors, zones, and free text. Note content and positions remain in the Note API. Embedded file data and AI drafts are not accepted. Layout storage is limited to 80,000 UTF-8 bytes.
+
+`GET /api/v1/workspaces/:workspaceId/canvas/events` is an authenticated server-sent event stream. The gateway checks session validity and workspace membership before subscription and before each notification; clients resync after reconnect. Notifications are emitted after successful writes. The event broker is process-local, so multiple gateway instances require a shared broker for immediate cross-instance delivery; the FE's 30-second reconciliation provides eventual consistency in the meantime.
+
+Attachments use `GET` and `POST /api/v1/workspaces/:workspaceId/notes/:noteId/attachments`, and `DELETE /api/v1/workspaces/:workspaceId/notes/:noteId/attachments/:attachmentId`. The POST body has `name`, `mimeType`, and base64 `data`. A note accepts up to three files of 512,000 bytes each, limited to PNG, JPEG, GIF, WebP, PDF and plain text. All operations require workspace membership. Files are stored in MongoDB and returned as data URLs to authenticated clients.
+
+`POST /api/v1/workspaces/:workspaceId/ai/suggest` accepts `{ "scenario": "next_steps" | "subtasks" | "criteria", "noteId": "optional note ID" }`. It returns validated suggestions, without creating notes or tasks. Set `OPENAI_API_KEY` and `OPENAI_MODEL` on the gateway to enable it; without both, the service returns `AI_UNAVAILABLE`. Workspace goal and selected note content are sent to OpenAI when suggestions are requested. The OpenAI API has separate billing and may retain data according to its policies. [OpenAI API quickstart](https://developers.openai.com/api/docs/quickstart)
+
 Send `Authorization: Bearer <access-token>` on every request. The gateway validates the token with Identity before calling Workspace; the client must not supply an actor id.
 
 - `POST /api/v1/workspaces`: `{ "name": "Team", "goal": "Our goal", "description": "Optional" }`. The creator becomes owner.

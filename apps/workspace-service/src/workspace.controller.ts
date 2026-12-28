@@ -6,6 +6,31 @@ import { WorkspaceService } from "./workspace.service";
 @UseGuards(GrpcAuthGuard)
 export class WorkspaceController {
   constructor(private readonly service: WorkspaceService) {}
+  @GrpcMethod("WorkspaceService", "ListAttachments") listAttachments(
+    data: Parameters<WorkspaceService["listAttachments"]>[0],
+  ) {
+    return this.service.listAttachments(data);
+  }
+  @GrpcMethod("WorkspaceService", "CreateAttachment") createAttachment(
+    data: Parameters<WorkspaceService["createAttachment"]>[0],
+  ) {
+    return this.service.createAttachment(data);
+  }
+  @GrpcMethod("WorkspaceService", "DeleteAttachment") deleteAttachment(
+    data: Parameters<WorkspaceService["deleteAttachment"]>[0],
+  ) {
+    return this.service.deleteAttachment(data);
+  }
+  @GrpcMethod("WorkspaceService", "GetCanvasLayout") getCanvasLayout(
+    data: Parameters<WorkspaceService["getCanvasLayout"]>[0],
+  ) {
+    return this.service.getCanvasLayout(data);
+  }
+  @GrpcMethod("WorkspaceService", "PutCanvasLayout") putCanvasLayout(
+    data: Parameters<WorkspaceService["putCanvasLayout"]>[0],
+  ) {
+    return this.service.putCanvasLayout(data);
+  }
   @GrpcMethod("WorkspaceService", "ListMembers") listMembers(data: {
     actorId: string;
     workspaceId: string;

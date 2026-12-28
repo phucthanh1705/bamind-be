@@ -17,9 +17,10 @@ import {
   ValidationPipe,
 } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
+import { NestExpressApplication } from "@nestjs/platform-express";
 import { ClientGrpc, ClientsModule, Transport } from "@nestjs/microservices";
 import { APP_GUARD } from "@nestjs/core";
-import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
+import { Throttle, ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
 import {
   IsEmail,
   IsString,
@@ -35,6 +36,8 @@ import {
 import { firstValueFrom, Observable, timeout } from "rxjs";
 import { status } from "@grpc/grpc-js";
 import helmet from "helmet";
+import { generateSuggestions } from "./ai-suggestions";
+import { CanvasEvents, type CanvasEvent } from "./canvas-events";
 import { identityAddress, protoPath } from "../../../libs/shared/config";
 import { join } from "node:path";
 import {
@@ -88,6 +91,29 @@ class UpdateTaskDto extends TaskDto {
   @IsString() @IsIn(["todo", "in_progress", "done"]) status!: string;
   @IsInt() @Min(1) expectedVersion!: number;
 }
+class CanvasLayoutDto {
+  @IsString() @MaxLength(80000) layout!: string;
+  @IsInt() @Min(0) expectedVersion!: number;
+}
+class AttachmentDto {
+  @IsString() @Length(1, 255) @Matches(/\S/) name!: string;
+  @IsString()
+  @IsIn([
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "application/pdf",
+    "text/plain",
+  ])
+  mimeType!: string;
+  @IsString() @Length(1, 700000) data!: string;
+}
+class AiSuggestionDto {
+  @IsString() @IsIn(["next_steps", "subtasks", "criteria"]) scenario!:
+    "next_steps" | "subtasks" | "criteria";
+  @IsOptional() @IsString() @Matches(/^[a-f0-9]{24}$/i) noteId?: string;
+}
 type IdentityClient = {
   register(data: RegisterDto): Observable<unknown>;
   verifyEmail(data: VerifyDto): Observable<unknown>;
@@ -110,6 +136,12 @@ type SessionReply = {
 type CookieResponse = {
   cookie(name: string, value: string, options: object): void;
   clearCookie(name: string, options: object): void;
+};
+type EventResponse = {
+  writeHead(status: number, headers: Record<string, string>): void;
+  write(data: string): boolean;
+  end(): void;
+  on(event: "close", callback: () => void): void;
 };
 const cookieOptions = () => ({
   httpOnly: true,
@@ -242,6 +274,19 @@ class AuthController implements OnModuleInit {
 }
 
 type WorkspaceClient = {
+  listAttachments(data: Record<string, unknown>): Observable<unknown>;
+  createAttachment(data: Record<string, unknown>): Observable<unknown>;
+  deleteAttachment(data: Record<string, unknown>): Observable<unknown>;
+  getCanvasLayout(data: {
+    actorId: string;
+    workspaceId: string;
+  }): Observable<unknown>;
+  putCanvasLayout(data: {
+    actorId: string;
+    workspaceId: string;
+    layout: string;
+    expectedVersion: number;
+  }): Observable<unknown>;
   listMembers(data: {
     actorId: string;
     workspaceId: string;
@@ -299,6 +344,7 @@ class WorkspaceController implements OnModuleInit {
   constructor(
     @Inject("IDENTITY") private readonly identityClient: ClientGrpc,
     @Inject("WORKSPACE") private readonly workspaceClient: ClientGrpc,
+    private readonly events: CanvasEvents,
   ) {}
   onModuleInit() {
     this.identity = authenticatedClient(
@@ -352,6 +398,177 @@ class WorkspaceController implements OnModuleInit {
       throw new HttpException({ code: "SERVICE_UNAVAILABLE" }, 503);
     }
   }
+  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @Get(":workspaceId/canvas/events")
+  async canvasEvents(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Res() response: EventResponse,
+  ) {
+    const actorId = await this.actor(authorization);
+    await this.entityCall(
+      this.workspace.getWorkspace({ actorId, workspaceId }),
+    );
+    response.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe();
+      response.end();
+    };
+    const send = (event: CanvasEvent) => {
+      void (async () => {
+        try {
+          const current = await this.actor(authorization);
+          if (current !== actorId) throw new Error("Principal changed");
+          await this.entityCall(
+            this.workspace.getWorkspace({ actorId, workspaceId }),
+          );
+          if (!closed && !response.write(`data: ${JSON.stringify(event)}\n\n`))
+            close();
+        } catch {
+          close();
+        }
+      })();
+    };
+    const unsubscribe = this.events.subscribe(workspaceId, send);
+    let checking = false;
+    const heartbeat = setInterval(() => {
+      if (checking) return;
+      checking = true;
+      void (async () => {
+        try {
+          const current = await this.actor(authorization);
+          if (current !== actorId) throw new Error("Principal changed");
+          await this.entityCall(
+            this.workspace.getWorkspace({ actorId, workspaceId }),
+          );
+          if (!closed && !response.write(": heartbeat\n\n")) close();
+        } catch {
+          close();
+        } finally {
+          checking = false;
+        }
+      })();
+    }, 20000);
+    response.on("close", close);
+    response.write('data: {"type":"ready"}\n\n');
+  }
+  @Post(":workspaceId/ai/suggest") async suggest(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Body() body: AiSuggestionDto,
+  ) {
+    const actorId = await this.actor(authorization);
+    const workspace = (await this.entityCall(
+      this.workspace.getWorkspace({ actorId, workspaceId }),
+    )) as { goal: string };
+    let title = workspace.goal;
+    let content = "";
+    if (body.noteId) {
+      const reply = (await this.entityCall(
+        this.workspace.listNotes({ actorId, workspaceId }),
+      )) as { notes: Array<{ id: string; title: string; content: string }> };
+      const note = reply.notes.find((item) => item.id === body.noteId);
+      if (!note) throw new HttpException({ code: "NOTE_NOT_FOUND" }, 404);
+      title = note.title;
+      content = note.content;
+    }
+    return generateSuggestions({
+      scenario: body.scenario,
+      goal: workspace.goal,
+      title,
+      content,
+    });
+  }
+  @Get(":workspaceId/notes/:noteId/attachments") async listAttachments(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Param("noteId") noteId: string,
+  ) {
+    return this.entityCall(
+      this.workspace.listAttachments({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        noteId,
+      }),
+    );
+  }
+  @Post(":workspaceId/notes/:noteId/attachments") async createAttachment(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Param("noteId") noteId: string,
+    @Body() body: AttachmentDto,
+  ) {
+    const result = await this.entityCall(
+      this.workspace.createAttachment({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        noteId,
+        ...body,
+      }),
+    );
+    this.events.publish(workspaceId, { type: "attachments", noteId });
+    return result;
+  }
+  @Delete(":workspaceId/notes/:noteId/attachments/:attachmentId")
+  async deleteAttachment(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Param("noteId") noteId: string,
+    @Param("attachmentId") attachmentId: string,
+  ) {
+    const result = await this.entityCall(
+      this.workspace.deleteAttachment({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        noteId,
+        attachmentId,
+      }),
+    );
+    this.events.publish(workspaceId, { type: "attachments", noteId });
+    return result;
+  }
+  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @Get(":workspaceId/canvas/layout")
+  async getCanvasLayout(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+  ) {
+    return this.entityCall(
+      this.workspace.getCanvasLayout({
+        actorId: await this.actor(authorization),
+        workspaceId,
+      }),
+    );
+  }
+  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @Put(":workspaceId/canvas/layout")
+  async putCanvasLayout(
+    @Headers("authorization") authorization: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Body() body: CanvasLayoutDto,
+  ) {
+    const result = await this.entityCall(
+      this.workspace.putCanvasLayout({
+        actorId: await this.actor(authorization),
+        workspaceId,
+        ...body,
+      }),
+    );
+    this.events.publish(workspaceId, {
+      type: "layout",
+      version: (result as { version: number }).version,
+    });
+    return result;
+  }
   @Get(":workspaceId/notes") async listNotes(
     @Headers("authorization") authorization: string | undefined,
     @Param("workspaceId") workspaceId: string,
@@ -368,7 +585,7 @@ class WorkspaceController implements OnModuleInit {
     @Param("workspaceId") workspaceId: string,
     @Body() body: NoteDto,
   ) {
-    return this.entityCall(
+    const result = await this.entityCall(
       this.workspace.createNote({
         actorId: await this.actor(authorization),
         workspaceId,
@@ -378,6 +595,8 @@ class WorkspaceController implements OnModuleInit {
         y: body.y,
       }),
     );
+    this.events.publish(workspaceId, { type: "notes" });
+    return result;
   }
   @Put(":workspaceId/notes/:noteId") async updateNote(
     @Headers("authorization") authorization: string | undefined,
@@ -385,7 +604,7 @@ class WorkspaceController implements OnModuleInit {
     @Param("noteId") noteId: string,
     @Body() body: UpdateNoteDto,
   ) {
-    return this.entityCall(
+    const result = await this.entityCall(
       this.workspace.updateNote({
         actorId: await this.actor(authorization),
         workspaceId,
@@ -397,6 +616,8 @@ class WorkspaceController implements OnModuleInit {
         expectedVersion: body.expectedVersion,
       }),
     );
+    this.events.publish(workspaceId, { type: "notes" });
+    return result;
   }
   @Delete(":workspaceId/notes/:noteId") async deleteNote(
     @Headers("authorization") authorization: string | undefined,
@@ -404,7 +625,7 @@ class WorkspaceController implements OnModuleInit {
     @Param("noteId") noteId: string,
     @Body() body: DeleteEntityDto,
   ) {
-    return this.entityCall(
+    const result = await this.entityCall(
       this.workspace.deleteNote({
         actorId: await this.actor(authorization),
         workspaceId,
@@ -412,6 +633,8 @@ class WorkspaceController implements OnModuleInit {
         expectedVersion: body.expectedVersion,
       }),
     );
+    this.events.publish(workspaceId, { type: "notes" });
+    return result;
   }
   @Get(":workspaceId/tasks") async listTasks(
     @Headers("authorization") authorization: string | undefined,
@@ -429,7 +652,7 @@ class WorkspaceController implements OnModuleInit {
     @Param("workspaceId") workspaceId: string,
     @Body() body: TaskDto,
   ) {
-    return this.entityCall(
+    const result = await this.entityCall(
       this.workspace.createTask({
         actorId: await this.actor(authorization),
         workspaceId,
@@ -439,6 +662,8 @@ class WorkspaceController implements OnModuleInit {
         dueDate: body.dueDate ?? "",
       }),
     );
+    this.events.publish(workspaceId, { type: "tasks" });
+    return result;
   }
   @Put(":workspaceId/tasks/:taskId") async updateTask(
     @Headers("authorization") authorization: string | undefined,
@@ -446,7 +671,7 @@ class WorkspaceController implements OnModuleInit {
     @Param("taskId") taskId: string,
     @Body() body: UpdateTaskDto,
   ) {
-    return this.entityCall(
+    const result = await this.entityCall(
       this.workspace.updateTask({
         actorId: await this.actor(authorization),
         workspaceId,
@@ -459,6 +684,8 @@ class WorkspaceController implements OnModuleInit {
         expectedVersion: body.expectedVersion,
       }),
     );
+    this.events.publish(workspaceId, { type: "tasks" });
+    return result;
   }
   @Delete(":workspaceId/tasks/:taskId") async deleteTask(
     @Headers("authorization") authorization: string | undefined,
@@ -466,7 +693,7 @@ class WorkspaceController implements OnModuleInit {
     @Param("taskId") taskId: string,
     @Body() body: DeleteEntityDto,
   ) {
-    return this.entityCall(
+    const result = await this.entityCall(
       this.workspace.deleteTask({
         actorId: await this.actor(authorization),
         workspaceId,
@@ -474,6 +701,8 @@ class WorkspaceController implements OnModuleInit {
         expectedVersion: body.expectedVersion,
       }),
     );
+    this.events.publish(workspaceId, { type: "tasks" });
+    return result;
   }
   @Post(":workspaceId/notes/:noteId/convert-to-task") async convertNoteToTask(
     @Headers("authorization") authorization: string | undefined,
@@ -481,7 +710,7 @@ class WorkspaceController implements OnModuleInit {
     @Param("noteId") noteId: string,
     @Body() body: TaskDto,
   ) {
-    return this.entityCall(
+    const result = await this.entityCall(
       this.workspace.convertNoteToTask({
         actorId: await this.actor(authorization),
         workspaceId,
@@ -492,6 +721,8 @@ class WorkspaceController implements OnModuleInit {
         dueDate: body.dueDate ?? "",
       }),
     );
+    this.events.publish(workspaceId, { type: "tasks" });
+    return result;
   }
   @Get(":workspaceId/members") async listMembers(
     @Headers("authorization") authorization: string | undefined,
@@ -640,12 +871,13 @@ class WorkspaceController implements OnModuleInit {
     ThrottlerModule.forRoot([{ ttl: 60000, limit: 10 }]),
   ],
   controllers: [AuthController, WorkspaceController],
-  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
+  providers: [CanvasEvents, { provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
 class GatewayModule {}
 async function bootstrap() {
   internalSecret();
-  const app = await NestFactory.create(GatewayModule);
+  const app = await NestFactory.create<NestExpressApplication>(GatewayModule);
+  app.useBodyParser("json", { limit: "800kb" });
   app.use(helmet());
   app.useGlobalPipes(
     new ValidationPipe({

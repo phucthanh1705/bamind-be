@@ -7,7 +7,12 @@ import { join } from "node:path";
 import { mongoUri } from "../../../libs/shared/config";
 import { WorkspaceController } from "./workspace.controller";
 import { WorkspaceService } from "./workspace.service";
-import { NoteSchema, TaskSchema, WorkspaceSchema } from "./workspace.schema";
+import {
+  AttachmentSchema,
+  NoteSchema,
+  TaskSchema,
+  WorkspaceSchema,
+} from "./workspace.schema";
 import { internalSecret } from "../../../libs/shared/grpc-auth";
 
 @Module({
@@ -17,6 +22,7 @@ import { internalSecret } from "../../../libs/shared/grpc-auth";
       { name: "Workspace", schema: WorkspaceSchema },
       { name: "Note", schema: NoteSchema },
       { name: "Task", schema: TaskSchema },
+      { name: "Attachment", schema: AttachmentSchema },
     ]),
   ],
   controllers: [WorkspaceController],
