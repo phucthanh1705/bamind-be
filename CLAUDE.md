@@ -1,8 +1,14 @@
 # Bamind Backend — AI Harness
 
-Backend for Bamind, an AI-powered collaborative workspace. Target stack: NestJS, TypeScript, MongoDB, Socket.IO, and provider-routed AI. `develop` is the integration branch; `main` is production. Use ticket `BAM-00` when no ticket exists.
+Backend for Bamind, an AI-powered collaborative workspace. Target stack: NestJS, TypeScript, MongoDB, Socket.IO, and provider-routed AI. `develop` is the integration branch; `main` is production.
 
 Read relevant `.claude/rules/` before editing. Product rules: AI facilitates; people decide. AI-generated content is always a draft until a user explicitly accepts it.
+
+## Branches and tickets
+
+- Before editing for each new task, fetch origin, switch to `develop`, and fast-forward it to `origin/develop`. Preserve local changes and stop if switching or updating would overwrite work or if the branches have diverged.
+- Unless the user supplies a ticket, find the highest numeric `BAM-<n>` in local and remote branch names and commit subjects across all refs. Increment it by one and use at least two digits (`BAM-00` → `BAM-01`, `BAM-09` → `BAM-10`).
+- Create and switch to a new branch from the updated `develop` using the naming convention below. Continue follow-up work for the same task on its existing branch with the same ticket.
 
 ## Workflow
 
