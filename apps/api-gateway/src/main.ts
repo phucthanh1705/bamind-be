@@ -1,6 +1,8 @@
 import "reflect-metadata";
 import {
   Logger,
+  Header,
+  HttpCode,
   Body,
   Controller,
   HttpException,
@@ -23,6 +25,7 @@ import { ClientGrpc, ClientsModule, Transport } from "@nestjs/microservices";
 import { APP_GUARD } from "@nestjs/core";
 import { Throttle, ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
 import {
+  IsUUID,
   IsEmail,
   isEmail,
   IsString,
@@ -33,13 +36,17 @@ import {
   IsNumber,
   IsInt,
   Min,
+  Max,
   IsIn,
 } from "class-validator";
 import { firstValueFrom, Observable, timeout } from "rxjs";
 import { status } from "@grpc/grpc-js";
 import { attachPreviews, workspaceTracker } from "./previews";
 import helmet from "helmet";
-import { generateSuggestions } from "./ai-suggestions";
+import { Meetings, MeetingError } from "./meetings";
+import { cloudMedia } from "./livekit";
+import { consumeWorkspaceBudget } from "./ai-provider";
+import { CanvasDrafts, generateSuggestions } from "./ai-suggestions";
 import { CanvasEvents, type CanvasEvent } from "./canvas-events";
 import { identityAddress, protoPath } from "../../../libs/shared/config";
 import { join } from "node:path";
@@ -130,6 +137,12 @@ class TeamDto {
   @IsIn(["invite", "revoke", "accept", "decline", "remove", "read"])
   action!: string;
   @IsString() @Length(1, 254) target!: string;
+}
+class ConfirmSuggestionDto {
+  @IsUUID("4") suggestionId!: string;
+  @IsNumber() x!: number;
+  @IsNumber() y!: number;
+  @IsInt() @Min(0) @Max(2147483647) expectedVersion!: number;
 }
 class AiSuggestionDto {
   @IsString() @IsIn(["next_steps", "subtasks", "criteria"]) scenario!:
@@ -374,6 +387,7 @@ type WorkspaceClient = {
     actorId: string;
     workspaceId: string;
   }): Observable<unknown>;
+  confirmSuggestion(data: Record<string, unknown>): Observable<unknown>;
   createNote(data: Record<string, unknown>): Observable<unknown>;
   updateNote(data: Record<string, unknown>): Observable<unknown>;
   deleteNote(data: Record<string, unknown>): Observable<unknown>;
@@ -386,6 +400,12 @@ type WorkspaceClient = {
   deleteTask(data: Record<string, unknown>): Observable<unknown>;
   convertNoteToTask(data: Record<string, unknown>): Observable<unknown>;
 };
+class MeetingSessionDto {
+  @IsUUID("4") sessionId!: string;
+}
+class EmptyJoinDto {}
+const media = cloudMedia();
+const meetings = media ? new Meetings(media) : undefined;
 @Throttle({ default: { getTracker: workspaceTracker } })
 @Controller("api/v1/workspaces")
 class WorkspaceController implements OnModuleInit {
@@ -403,6 +423,86 @@ class WorkspaceController implements OnModuleInit {
     this.workspace = authenticatedClient(
       this.workspaceClient.getService<WorkspaceClient>("WorkspaceService"),
     );
+  }
+  private timer?: ReturnType<typeof setInterval>;
+  onApplicationBootstrap() {
+    if (meetings)
+      this.timer = setInterval(
+        () =>
+          void meetings
+            .reconcile()
+            .catch(() => Logger.warn("Meeting reconciliation failed")),
+        15000,
+      );
+  }
+  onModuleDestroy() {
+    clearInterval(this.timer);
+  }
+  private async meetingMember(auth: string | undefined, workspaceId: string) {
+    const user = await this.actor(auth);
+    const workspace = workspaceId.toLowerCase();
+    await this.entityCall(
+      this.workspace.getWorkspace({ actorId: user, workspaceId: workspace }),
+    );
+    return {
+      user,
+      workspace,
+      check: async () =>
+        (await this.authorizePreview(auth!, workspace)) === user,
+    };
+  }
+  private async meeting<T>(
+    action: (service: Meetings) => Promise<T>,
+  ): Promise<T> {
+    try {
+      if (meetings) return await action(meetings);
+    } catch (error) {
+      if (error instanceof MeetingError)
+        throw new HttpException({ code: error.message }, 409);
+    }
+    throw new HttpException({ code: "MEETING_UNAVAILABLE" }, 503);
+  }
+  @Get(":workspaceId/meeting/status")
+  @Header("Cache-Control", "no-store")
+  async meetingStatus(
+    @Headers("authorization") auth: string | undefined,
+    @Param("workspaceId") id: string,
+  ) {
+    const member = await this.meetingMember(auth, id);
+    return this.meeting((m) => m.status(member));
+  }
+  @Post(":workspaceId/meeting/join")
+  @Header("Cache-Control", "no-store")
+  @HttpCode(200)
+  async meetingJoin(
+    @Headers("authorization") auth: string | undefined,
+    @Param("workspaceId") id: string,
+    @Body() body: EmptyJoinDto,
+  ) {
+    if (Object.keys(body).length)
+      throw new HttpException({ code: "INVALID_ENTITY" }, 400);
+    const member = await this.meetingMember(auth, id);
+    return this.meeting((m) => m.join(member));
+  }
+  @Post(":workspaceId/meeting/heartbeat")
+  @HttpCode(204)
+  async meetingHeartbeat(
+    @Headers("authorization") auth: string | undefined,
+    @Param("workspaceId") id: string,
+    @Body() body: MeetingSessionDto,
+  ) {
+    const member = await this.meetingMember(auth, id);
+    return this.meeting(async (m) => m.heartbeat(member, body.sessionId));
+  }
+  @Post(":workspaceId/meeting/leave")
+  @HttpCode(204)
+  async meetingLeave(
+    @Headers("authorization") auth: string | undefined,
+    @Param("workspaceId") id: string,
+    @Body() body: MeetingSessionDto,
+  ) {
+    const member = await this.meetingMember(auth, id);
+    return this.meeting((m) => m.leave(member, body.sessionId));
   }
   async authorizePreview(auth: string, workspaceId: string) {
     const actorId = await this.actor(auth);
@@ -524,23 +624,27 @@ class WorkspaceController implements OnModuleInit {
     response.on("close", close);
     response.write('data: {"type":"ready"}\n\n');
   }
-  @Post(":workspaceId/ai/suggest") async suggest(
+  @Throttle({ default: { limit: 8, ttl: 60000, getTracker: workspaceTracker } })
+  @Post(":workspaceId/ai/suggest")
+  async suggest(
     @Headers("authorization") authorization: string | undefined,
     @Param("workspaceId") workspaceId: string,
     @Body() body: AiSuggestionDto,
   ) {
+    workspaceId = workspaceId.toLowerCase();
     const actorId = await this.actor(authorization);
     const workspace = (await this.entityCall(
       this.workspace.getWorkspace({ actorId, workspaceId }),
     )) as { goal: string };
+    const sourceId = body.noteId?.toLowerCase();
     let title = workspace.goal;
     let content = "";
     {
       const reply = (await this.entityCall(
         this.workspace.listNotes({ actorId, workspaceId }),
       )) as { notes: Array<{ id: string; title: string; content: string }> };
-      const note = body.noteId
-        ? (reply.notes ?? []).find((item) => item.id === body.noteId)
+      const note = sourceId
+        ? (reply.notes ?? []).find((item) => item.id === sourceId)
         : { id: "__goal__", title: workspace.goal, content: "" };
       if (!note) throw new HttpException({ code: "NOTE_NOT_FOUND" }, 404);
       title = note.title;
@@ -586,12 +690,53 @@ class WorkspaceController implements OnModuleInit {
         description: (note.content ?? "").slice(0, 550),
       });
     }
-    return generateSuggestions({
+    consumeWorkspaceBudget(workspaceId);
+    const result = await generateSuggestions({
       scenario: body.scenario,
       goal: workspace.goal,
       title,
       content,
     });
+    this.drafts.remember(
+      actorId,
+      workspaceId,
+      sourceId ?? "__goal__",
+      result.suggestions,
+    );
+    return result;
+  }
+  private readonly drafts = new CanvasDrafts();
+  @Post(":workspaceId/ai/confirm")
+  @HttpCode(200)
+  async confirmSuggestion(
+    @Headers("authorization") auth: string | undefined,
+    @Param("workspaceId") workspaceId: string,
+    @Body() body: ConfirmSuggestionDto,
+  ) {
+    workspaceId = workspaceId.toLowerCase();
+    const actorId = await this.actor(auth);
+    const draft = this.drafts.resolve(actorId, workspaceId, body.suggestionId);
+    const result = (await this.entityCall(
+      this.workspace.confirmSuggestion({
+        ...draft,
+        x: body.x,
+        y: body.y,
+        expectedVersion: body.expectedVersion,
+      }),
+    )) as {
+      note: { id: string; version: number };
+      canvas: { layout: string; version: number };
+    };
+    this.events.publish(workspaceId, {
+      type: "notes",
+      noteId: result.note.id,
+      version: result.note.version,
+    });
+    this.events.publish(workspaceId, {
+      type: "layout",
+      version: result.canvas.version,
+    });
+    return result;
   }
   @Throttle({
     default: { limit: 90, ttl: 60000, getTracker: workspaceTracker },

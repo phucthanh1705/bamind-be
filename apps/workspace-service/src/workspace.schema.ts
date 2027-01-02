@@ -5,6 +5,8 @@ export const WorkspaceSchema = new Schema(
     name: { type: String, required: true, maxlength: 100 },
     goal: { type: String, required: true, maxlength: 2000 },
     description: { type: String, default: "", maxlength: 4000 },
+    pendingAiNode: String,
+    aiReceipts: [{ _id: false, id: String, until: Number }],
     canvasLayout: { type: String, default: "" },
     canvasVersion: { type: Number, default: 0 },
     pending: [
@@ -40,6 +42,8 @@ export const NoteSchema = new Schema(
     authorId: { type: String, required: true },
     title: { type: String, required: true, maxlength: 200 },
     content: { type: String, default: "", maxlength: 10000 },
+    provenance: { type: String, enum: ["user", "confirmed"], default: "user" },
+    aiParentId: String,
     x: { type: Number, required: true },
     y: { type: Number, required: true },
     version: { type: Number, required: true, default: 1 },

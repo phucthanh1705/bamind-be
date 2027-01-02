@@ -99,6 +99,12 @@ export class WorkspaceController {
   }) {
     return this.service.listNotes(data);
   }
+  @GrpcMethod("WorkspaceService", "ConfirmSuggestion")
+  confirmSuggestion(
+    data: Parameters<WorkspaceService["confirmSuggestion"]>[0],
+  ) {
+    return this.service.confirmSuggestion(data);
+  }
   @GrpcMethod("WorkspaceService", "CreateNote") createNote(
     data: Parameters<WorkspaceService["createNote"]>[0],
   ) {

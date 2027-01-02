@@ -23,6 +23,8 @@ type Workspace = {
     read: boolean;
   }[];
   receipts?: { userId: string; id: string }[];
+  pendingAiNode?: string;
+  aiReceipts?: { id: string; until: number }[];
   canvasLayout?: string;
   canvasVersion?: number;
   members: { userId: string; role: string }[];
@@ -217,8 +219,172 @@ export class WorkspaceService {
       });
     return { message: "ATTACHMENT_DELETED" };
   }
+
+  // Standalone Mongo: commit layout and a recoverable note write in the same
+  // versioned workspace update. Replaying never overwrites later note edits.
+  private async finishNode(workspaceId: string, pending?: string) {
+    if (!pending) return;
+    const { nodeId, ...fields } = JSON.parse(pending);
+    await this.notes.updateOne(
+      { _id: nodeId, workspaceId },
+      {
+        $setOnInsert: {
+          ...fields,
+          workspaceId,
+          version: 1,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      },
+      { upsert: true, timestamps: false },
+    );
+    await this.workspaces.updateOne(
+      { _id: workspaceId, pendingAiNode: pending },
+      { $unset: { pendingAiNode: 1 } },
+    );
+  }
+  async confirmSuggestion(input: {
+    actorId: string;
+    workspaceId: string;
+    nodeId: string;
+    parentId: string;
+    title: string;
+    content: string;
+    kind: string;
+    criteria?: string[];
+    x: number;
+    y: number;
+    expectedVersion: number;
+  }) {
+    const { actorId, workspaceId, nodeId, parentId, x, y, expectedVersion } =
+      input;
+    const ws = await this.member(workspaceId, actorId);
+    if (
+      !/^[a-f0-9]{24}$/.test(nodeId) ||
+      !this.validPosition(x) ||
+      !this.validPosition(y) ||
+      !this.validText(input.title, 200, true) ||
+      !this.validText(input.content, 1000, true) ||
+      !Number.isInteger(expectedVersion) ||
+      expectedVersion < 0 ||
+      !Array.isArray(input.criteria ?? []) ||
+      (input.criteria ?? []).length > 10 ||
+      (input.criteria ?? []).some((c) => !this.validText(c, 1000, true))
+    )
+      throw invalid("INVALID_AI_NODE");
+    await this.finishNode(workspaceId, ws.pendingAiNode);
+    const filter = {
+      _id: nodeId,
+      workspaceId,
+      authorId: actorId,
+      provenance: "confirmed",
+    };
+    const existing = await this.notes.findOne(filter).lean();
+    if (existing)
+      return {
+        note: this.noteReply(existing),
+        canvas: await this.getCanvasLayout(input),
+      };
+    const now = Date.now();
+    const aiReceipts = (ws.aiReceipts ?? []).filter((r) => r.until > now);
+    if (aiReceipts.some((r) => r.id === nodeId))
+      throw new RpcException({
+        code: status.NOT_FOUND,
+        message: "NOTE_NOT_FOUND",
+      });
+    aiReceipts.push({ id: nodeId, until: now + 900000 });
+    if ((ws.canvasVersion ?? 0) !== expectedVersion) throw conflict();
+    if (parentId !== "__goal__") {
+      if (
+        !/^[a-f0-9]{24}$/.test(parentId) ||
+        !(await this.notes.exists({ _id: parentId, workspaceId }))
+      )
+        throw new RpcException({
+          code: status.NOT_FOUND,
+          message: "NOTE_NOT_FOUND",
+        });
+    }
+    const layout = ws.canvasLayout
+      ? JSON.parse(ws.canvasLayout)
+      : {
+          goalPosition: { x: 0, y: 0 },
+          nodeMeta: {},
+          connectors: [],
+          zones: [],
+          freeTexts: [],
+        };
+    const defaults = {
+      kind: "idea",
+      accent: "default",
+      emoji: "",
+      criteria: [],
+      links: [],
+      attachments: [],
+      votes: 0,
+    };
+    if (parentId !== "__goal__" && !layout.nodeMeta[parentId])
+      layout.nodeMeta[parentId] = defaults;
+    if (layout.nodeMeta[nodeId]) throw conflict();
+    layout.nodeMeta[nodeId] = {
+      ...defaults,
+      parentId,
+      confirmedAi: true,
+      kind: input.kind,
+      accent: "ai",
+      criteria: (input.criteria ?? []).map((text, i) => ({
+        id: nodeId + "-" + i,
+        text,
+        done: false,
+      })),
+    };
+    layout.connectors.push({
+      id: "ai-" + nodeId,
+      fromId: parentId,
+      toId: nodeId,
+      style: "solid",
+      showArrow: true,
+    });
+    const serialized = JSON.stringify(layout);
+    if (!validCanvasLayout(layout) || Buffer.byteLength(serialized) > 80000)
+      throw invalid("INVALID_CANVAS_LAYOUT");
+    const pendingAiNode = JSON.stringify({
+      nodeId,
+      authorId: actorId,
+      title: input.title.trim(),
+      content: input.content.trim(),
+      x,
+      y,
+      provenance: "confirmed",
+      aiParentId: parentId,
+    });
+    const saved = await this.workspaces
+      .findOneAndUpdate(
+        {
+          _id: workspaceId,
+          "members.userId": actorId,
+          pendingAiNode: null,
+          canvasVersion:
+            expectedVersion === 0 ? { $in: [0, null] } : expectedVersion,
+        },
+        {
+          $set: { canvasLayout: serialized, pendingAiNode, aiReceipts },
+          $inc: { canvasVersion: 1 },
+        },
+        { new: true },
+      )
+      .lean();
+    if (!saved) throw conflict();
+    await this.finishNode(workspaceId, pendingAiNode);
+    const note = await this.notes.findOne(filter).lean();
+    if (!note) throw conflict();
+    return {
+      note: this.noteReply(note),
+      canvas: { layout: serialized, version: expectedVersion + 1 },
+    };
+  }
   async getCanvasLayout(input: { actorId: string; workspaceId: string }) {
     const workspace = await this.member(input.workspaceId, input.actorId);
+    await this.finishNode(input.workspaceId, workspace.pendingAiNode);
     return {
       layout: workspace.canvasLayout || "",
       version: workspace.canvasVersion || 0,
@@ -252,6 +418,7 @@ export class WorkspaceService {
         {
           _id: input.workspaceId,
           "members.userId": input.actorId,
+          pendingAiNode: null,
           canvasVersion: versionFilter,
         },
         { $set: { canvasLayout: input.layout }, $inc: { canvasVersion: 1 } },
@@ -291,7 +458,8 @@ export class WorkspaceService {
     };
   }
   async listNotes(input: { actorId: string; workspaceId: string }) {
-    await this.member(input.workspaceId, input.actorId);
+    const ws = await this.member(input.workspaceId, input.actorId);
+    await this.finishNode(input.workspaceId, ws.pendingAiNode);
     const notes = await this.notes
       .find({ workspaceId: input.workspaceId })
       .sort({ updatedAt: -1 })
