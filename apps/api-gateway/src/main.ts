@@ -24,6 +24,7 @@ import { APP_GUARD } from "@nestjs/core";
 import { Throttle, ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
 import {
   IsEmail,
+  isEmail,
   IsString,
   IsOptional,
   Length,
@@ -125,12 +126,18 @@ class AttachmentDto {
   mimeType!: string;
   @IsString() @Length(1, 700000) data!: string;
 }
+class TeamDto {
+  @IsIn(["invite", "revoke", "accept", "decline", "remove", "read"])
+  action!: string;
+  @IsString() @Length(1, 254) target!: string;
+}
 class AiSuggestionDto {
   @IsString() @IsIn(["next_steps", "subtasks", "criteria"]) scenario!:
     "next_steps" | "subtasks" | "criteria";
   @IsOptional() @IsString() @Matches(/^[a-f0-9]{24}$/i) noteId?: string;
 }
 type IdentityClient = {
+  sendInvitation(data: { email: string }): Observable<unknown>;
   googleLogin(data: { token: string }): Observable<SessionReply>;
   verifyEmail(data: VerifyDto): Observable<unknown>;
   login(data: LoginDto): Observable<SessionReply>;
@@ -140,7 +147,7 @@ type IdentityClient = {
   resetPassword(data: ResetPasswordDto): Observable<unknown>;
   validateAccess(data: {
     accessToken: string;
-  }): Observable<{ userId: string; roles: string[] }>;
+  }): Observable<{ userId: string; email: string; roles: string[] }>;
   logout(data: { accessToken: string }): Observable<unknown>;
 };
 type SessionReply = {
@@ -308,6 +315,14 @@ class AuthController implements OnModuleInit {
 }
 
 type WorkspaceClient = {
+  inbox(data: { actorId: string; email: string }): Observable<unknown>;
+  manageTeam(data: {
+    actorId: string;
+    email: string;
+    workspaceId: string;
+    action: string;
+    target: string;
+  }): Observable<unknown>;
   listAttachments(data: Record<string, unknown>): Observable<unknown>;
   createAttachment(data: Record<string, unknown>): Observable<unknown>;
   deleteAttachment(data: Record<string, unknown>): Observable<unknown>;
@@ -396,7 +411,10 @@ class WorkspaceController implements OnModuleInit {
     );
     return actorId;
   }
-  private async actor(authorization?: string): Promise<string> {
+  private async actor(authorization?: string) {
+    return (await this.principal(authorization)).userId;
+  }
+  private async principal(authorization?: string) {
     const match = /^Bearer ([^\s]+)$/.exec(authorization ?? "");
     if (!match) throw new HttpException({ code: "INVALID_ACCESS_TOKEN" }, 401);
     try {
@@ -404,9 +422,9 @@ class WorkspaceController implements OnModuleInit {
         this.identity
           .validateAccess({ accessToken: match[1] })
           .pipe(timeout(5000)),
-      )) as { userId: string };
+      )) as { userId: string; email: string };
       if (!principal.userId) throw new Error("Invalid principal");
-      return principal.userId;
+      return principal;
     } catch (error) {
       if ((error as { code?: number }).code === status.UNAUTHENTICATED)
         throw new HttpException({ code: "INVALID_ACCESS_TOKEN" }, 401);
@@ -517,14 +535,56 @@ class WorkspaceController implements OnModuleInit {
     )) as { goal: string };
     let title = workspace.goal;
     let content = "";
-    if (body.noteId) {
+    {
       const reply = (await this.entityCall(
         this.workspace.listNotes({ actorId, workspaceId }),
       )) as { notes: Array<{ id: string; title: string; content: string }> };
-      const note = reply.notes.find((item) => item.id === body.noteId);
+      const note = body.noteId
+        ? (reply.notes ?? []).find((item) => item.id === body.noteId)
+        : { id: "__goal__", title: workspace.goal, content: "" };
       if (!note) throw new HttpException({ code: "NOTE_NOT_FOUND" }, 404);
       title = note.title;
-      content = note.content;
+      const saved = (await this.entityCall(
+        this.workspace.getCanvasLayout({ actorId, workspaceId }),
+      )) as { layout: string };
+      const layout = JSON.parse(saved.layout || "{}") as {
+        nodeMeta?: Record<
+          string,
+          {
+            parentId?: string;
+            criteria: { text: string; done: boolean; blocker?: boolean }[];
+          }
+        >;
+        connectors?: { fromId: string; toId: string }[];
+      };
+      const meta = layout.nodeMeta?.[note.id];
+      const related = new Set([
+        meta?.parentId,
+        ...(layout.connectors ?? [])
+          .filter((c) => c.toId === note.id)
+          .map((c) => c.fromId),
+      ]);
+      const previous = (reply.notes ?? [])
+        .filter((n) => related.has(n.id))
+        .slice(0, 4)
+        .map((n) => n.title.slice(0, 100));
+      const children = (reply.notes ?? []).filter(
+        (n) => layout.nodeMeta?.[n.id]?.parentId === note.id,
+      );
+      const open = [
+        ...(meta?.criteria ?? []),
+        ...children.flatMap((n) => layout.nodeMeta?.[n.id]?.criteria ?? []),
+      ]
+        .filter((c) => !c.done)
+        .sort((a, b) => Number(!!b.blocker) - Number(!!a.blocker))
+        .slice(0, 4)
+        .map((c) => ({ blocker: !!c.blocker, text: c.text.slice(0, 120) }));
+      content = JSON.stringify({
+        open,
+        previous,
+        children: children.slice(0, 4).map((n) => n.title.slice(0, 70)),
+        description: (note.content ?? "").slice(0, 550),
+      });
     }
     return generateSuggestions({
       scenario: body.scenario,
@@ -728,6 +788,8 @@ class WorkspaceController implements OnModuleInit {
       }),
     );
     this.events.publish(workspaceId, { type: "tasks" });
+    const assigned = (result as { assigneeId?: string }).assigneeId;
+    if (assigned) this.events.publish("user:" + assigned, { type: "tasks" });
     return result;
   }
   @Put(":workspaceId/tasks/:taskId") async updateTask(
@@ -750,6 +812,8 @@ class WorkspaceController implements OnModuleInit {
       }),
     );
     this.events.publish(workspaceId, { type: "tasks" });
+    const assigned = (result as { assigneeId?: string }).assigneeId;
+    if (assigned) this.events.publish("user:" + assigned, { type: "tasks" });
     return result;
   }
   @Delete(":workspaceId/tasks/:taskId") async deleteTask(
@@ -767,6 +831,8 @@ class WorkspaceController implements OnModuleInit {
       }),
     );
     this.events.publish(workspaceId, { type: "tasks" });
+    const assigned = (result as { assigneeId?: string }).assigneeId;
+    if (assigned) this.events.publish("user:" + assigned, { type: "tasks" });
     return result;
   }
   @Post(":workspaceId/notes/:noteId/convert-to-task") async convertNoteToTask(
@@ -787,9 +853,82 @@ class WorkspaceController implements OnModuleInit {
       }),
     );
     this.events.publish(workspaceId, { type: "tasks" });
+    const assigned = (result as { assigneeId?: string }).assigneeId;
+    if (assigned) this.events.publish("user:" + assigned, { type: "tasks" });
     return result;
   }
-  @Get(":workspaceId/members") async listMembers(
+  @Throttle({
+    default: { limit: 90, ttl: 60000, getTracker: workspaceTracker },
+  })
+  @Get("notifications/:mode")
+  async inbox(
+    @Headers("authorization") auth: string,
+    @Param("mode") mode: string,
+  ) {
+    const { userId: actorId, email } = await this.principal(auth);
+    if (mode === "wait") {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          offEmail();
+          offActor();
+          resolve();
+        };
+        const timer = setTimeout(finish, 20000);
+        const offEmail = this.events.subscribe("email:" + email, finish);
+        const offActor = this.events.subscribe("user:" + actorId, finish);
+      });
+      if ((await this.actor(auth)) !== actorId)
+        throw new HttpException({ code: "INVALID_ACCESS_TOKEN" }, 401);
+    }
+    return this.entityCall(this.workspace.inbox({ actorId, email }));
+  }
+  @Throttle({
+    default: { limit: 10, ttl: 60000, getTracker: workspaceTracker },
+  })
+  @Post(":workspaceId/team")
+  async team(
+    @Headers("authorization") auth: string,
+    @Param("workspaceId") workspaceId: string,
+    @Body() body: TeamDto,
+  ) {
+    const { userId: actorId, email } = await this.principal(auth);
+    const { action } = body;
+    const target = body.target.trim().toLowerCase();
+    if ((action === "invite" || action === "revoke") && !isEmail(target))
+      throw new HttpException({ code: "INVALID_EMAIL" }, 400);
+    const result = await this.entityCall(
+      this.workspace.manageTeam({
+        actorId,
+        email,
+        workspaceId,
+        action,
+        target,
+      }),
+    );
+    if (action === "invite" || action === "revoke")
+      this.events.publish("email:" + target, { type: "membership" });
+    else this.events.publish("user:" + actorId, { type: "membership" });
+    if (action === "remove")
+      this.events.publish("user:" + target, { type: "membership" });
+    if (action === "accept" || action === "remove" || action === "decline")
+      this.events.publish(workspaceId, { type: "membership" });
+    if (action === "invite") {
+      try {
+        await firstValueFrom(
+          this.identity.sendInvitation({ email: target }).pipe(timeout(12000)),
+        );
+      } catch {
+        return { message: "INBOX_ONLY" };
+      }
+    }
+    return result;
+  }
+  @Throttle({
+    default: { limit: 60, ttl: 60000, getTracker: workspaceTracker },
+  })
+  @Get(":workspaceId/members")
+  async listMembers(
     @Headers("authorization") authorization: string | undefined,
     @Param("workspaceId") workspaceId: string,
   ) {
@@ -804,12 +943,16 @@ class WorkspaceController implements OnModuleInit {
     @Headers("authorization") authorization: string | undefined,
     @Body() body: InvitationDto,
   ) {
-    return this.invitationCall(
+    const accepted = await this.invitationCall(
       this.workspace.acceptInvitation({
         actorId: await this.actor(authorization),
         token: body.token,
       }),
     );
+    this.events.publish((accepted as { id: string }).id, {
+      type: "membership",
+    });
+    return accepted;
   }
   @Post(":workspaceId/invitations") async createInvitation(
     @Headers("authorization") authorization: string | undefined,

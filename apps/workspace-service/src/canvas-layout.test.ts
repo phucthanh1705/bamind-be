@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { validCanvasLayout } from "./canvas-layout";
+import { validCanvasLayout, readyToClose } from "./canvas-layout";
 
 const layout = () => ({
   goalPosition: { x: 36, y: 180 },
@@ -41,4 +41,41 @@ describe("canvas layout validation", () => {
       validCanvasLayout({ ...layout(), goalPosition: { x: 0, y: Infinity } }),
     ).toBe(false);
   });
+});
+
+test("rejects orphan and cyclic work trees while allowing a blocker under the goal", () => {
+  const data = layout();
+  const id = Object.keys(data.nodeMeta)[0];
+  const node = Object.values(data.nodeMeta)[0];
+  const check = (parentId: string) =>
+    validCanvasLayout({
+      ...data,
+      nodeMeta: {
+        [id]: {
+          ...node,
+          parentId,
+          milestone: true,
+          criteria: [{ ...node.criteria[0], blocker: true }],
+        },
+      },
+    });
+  expect(check("__goal__")).toBe(true);
+  expect(check(id)).toBe(false);
+  expect(check("507f1f77bcf86cd799439019")).toBe(false);
+});
+test("closing a parent requires evidence for every child, including nested work", () => {
+  const nodes = {
+    a: { criteria: [] },
+    b: { parentId: "a", criteria: [] },
+    c: { parentId: "b", criteria: [{ done: false }] },
+    unrelated: { criteria: [{ done: false }] },
+  };
+  const task = { sourceNoteId: "c", status: "done" };
+  expect(readyToClose(nodes, "a", [task])).toBe(false);
+  nodes.c.criteria[0].done = true;
+  expect(readyToClose(nodes, "a", [{ ...task, status: "todo" }])).toBe(false);
+  expect(readyToClose(nodes, "a", [task])).toBe(true);
+  expect(
+    readyToClose({ ...nodes, c: { ...nodes.c, criteria: [] } }, "a", []),
+  ).toBe(false);
 });

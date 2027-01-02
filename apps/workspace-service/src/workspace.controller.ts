@@ -6,6 +6,16 @@ import { WorkspaceService } from "./workspace.service";
 @UseGuards(GrpcAuthGuard)
 export class WorkspaceController {
   constructor(private readonly service: WorkspaceService) {}
+  @GrpcMethod("WorkspaceService", "Inbox") inbox(
+    data: Parameters<WorkspaceService["inbox"]>[0],
+  ) {
+    return this.service.inbox(data);
+  }
+  @GrpcMethod("WorkspaceService", "ManageTeam") manageTeam(
+    data: Parameters<WorkspaceService["manageTeam"]>[0],
+  ) {
+    return this.service.manageTeam(data);
+  }
   @GrpcMethod("WorkspaceService", "ListAttachments") listAttachments(
     data: Parameters<WorkspaceService["listAttachments"]>[0],
   ) {

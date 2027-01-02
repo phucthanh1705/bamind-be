@@ -1,6 +1,8 @@
 syntax = "proto3";
 package workspace;
 service WorkspaceService {
+  rpc Inbox (InboxRequest) returns (InboxReply);
+  rpc ManageTeam (TeamRequest) returns (WorkspaceMessage);
   rpc CreateWorkspace (CreateWorkspaceRequest) returns (WorkspaceReply);
   rpc ListWorkspaces (ActorRequest) returns (WorkspaceListReply);
   rpc GetWorkspace (WorkspaceRequest) returns (WorkspaceReply);
@@ -32,7 +34,7 @@ message AttachmentsReply { repeated AttachmentReply attachments = 1; }
 message CanvasLayoutReply { string layout = 1; int32 version = 2; }
 message PutCanvasLayoutRequest { string actorId = 1; string workspaceId = 2; string layout = 3; int32 expectedVersion = 4; }
 message MemberReply { string userId = 1; string role = 2; }
-message MembersReply { repeated MemberReply members = 1; }
+message MembersReply { repeated MemberReply members = 1; repeated string pendingEmails = 2; }
 message InvitationReply { string token = 1; string expiresAt = 2; }
 message AcceptInvitationRequest { string actorId = 1; string token = 2; }
 message WorkspaceMessage { string message = 1; }
@@ -52,3 +54,8 @@ message TasksReply { repeated TaskReply tasks = 1; }
 message CreateTaskRequest { string actorId = 1; string workspaceId = 2; string title = 3; string description = 4; string assigneeId = 5; string dueDate = 6; }
 message UpdateTaskRequest { string actorId = 1; string workspaceId = 2; string taskId = 3; string title = 4; string description = 5; string assigneeId = 6; string dueDate = 7; string status = 8; int32 expectedVersion = 9; }
 message ConvertNoteToTaskRequest { string actorId = 1; string workspaceId = 2; string noteId = 3; string title = 4; string description = 5; string assigneeId = 6; string dueDate = 7; }
+
+message InboxRequest { string actorId=1; string email=2; }
+message TeamRequest { string actorId=1; string email=2; string workspaceId=3; string action=4; string target=5; }
+message Notice { string id=1; string workspaceId=2; string title=3; string kind=4; bool read=5; string at=6; }
+message InboxReply { repeated Notice items=1; }

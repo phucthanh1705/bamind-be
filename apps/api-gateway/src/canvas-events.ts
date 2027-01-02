@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 
 export type CanvasEvent = {
-  type: "layout" | "notes" | "attachments" | "tasks";
+  type: "layout" | "notes" | "attachments" | "tasks" | "membership";
   version?: number;
   noteId?: string;
 };

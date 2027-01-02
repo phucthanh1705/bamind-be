@@ -4,13 +4,25 @@ import { RpcException } from "@nestjs/microservices";
 import { status } from "@grpc/grpc-js";
 import { isValidObjectId, Model } from "mongoose";
 import { createHash, randomBytes } from "node:crypto";
-import { validCanvasLayout } from "./canvas-layout";
+import {
+  validCanvasLayout,
+  readyToClose,
+  type WorkNode,
+} from "./canvas-layout";
 
 type Workspace = {
   _id: { toString(): string };
   name: string;
   goal: string;
   description: string;
+  pending?: {
+    id: string;
+    email: string;
+    created: Date;
+    expires: Date;
+    read: boolean;
+  }[];
+  receipts?: { userId: string; id: string }[];
   canvasLayout?: string;
   canvasVersion?: number;
   members: { userId: string; role: string }[];
@@ -471,6 +483,33 @@ export class WorkspaceService {
       throw invalid("INVALID_TASK");
     const dueDate = this.validTask(input);
     await this.assignee(workspace, input.assigneeId);
+    if (input.status === "done" && workspace.canvasLayout) {
+      const nodes = (
+        JSON.parse(workspace.canvasLayout) as {
+          nodeMeta: Record<string, WorkNode>;
+        }
+      ).nodeMeta;
+      const related = await this.tasks
+        .find({ workspaceId: input.workspaceId })
+        .select("sourceNoteId status")
+        .lean();
+      const source = related.find(
+        (t) => String(t._id) === input.taskId,
+      )?.sourceNoteId;
+      if (
+        typeof source === "string" &&
+        source &&
+        !readyToClose(
+          nodes,
+          source,
+          related.map((t) => ({
+            sourceNoteId: t.sourceNoteId,
+            status: t.status,
+          })),
+        )
+      )
+        throw invalid("WORK_INCOMPLETE");
+    }
     const task = await this.tasks
       .findOneAndUpdate(
         {
@@ -577,7 +616,7 @@ export class WorkspaceService {
       });
     const doc = await this.workspaces
       .findOne({ _id: input.workspaceId, "members.userId": input.actorId })
-      .select("members")
+      .select("members pending")
       .lean();
     if (!doc)
       throw new RpcException({
@@ -585,11 +624,200 @@ export class WorkspaceService {
         message: "WORKSPACE_NOT_FOUND",
       });
     return {
+      pendingEmails: doc.members.some(
+        (m) => m.role === "owner" && m.userId === input.actorId,
+      )
+        ? (doc.pending ?? [])
+            .filter((p) => p.expires > new Date())
+            .map((p) => p.email)
+        : [],
       members: doc.members.map((member) => ({
         userId: member.userId,
         role: member.role,
       })),
     };
+  }
+  async inbox({ actorId, email }: { actorId: string; email: string }) {
+    if (!isValidObjectId(actorId) || !email) throw invalid("INVALID_ACCOUNT");
+    const now = new Date();
+    const docs = await this.workspaces
+      .find({
+        $or: [{ "members.userId": actorId }, { "pending.email": email }],
+      })
+      .sort({ updatedAt: -1 })
+      .limit(200)
+      .select("name members pending receipts")
+      .lean();
+    const memberDocs = docs.filter((d) =>
+      d.members.some((m) => m.userId === actorId),
+    );
+    const items = docs.flatMap((d) =>
+      (d.pending ?? [])
+        .filter(
+          (p) =>
+            p.email === email &&
+            p.expires > now &&
+            !d.members.some((m) => m.userId === actorId),
+        )
+        .map((p) => ({
+          id: p.id,
+          workspaceId: String(d._id),
+          at: p.created.toISOString(),
+          title: d.name,
+          kind: "invite",
+          read: !!p.read,
+        })),
+    );
+    const byId = new Map(memberDocs.map((d) => [String(d._id), d]));
+    const tasks = await this.tasks
+      .find({ workspaceId: { $in: [...byId.keys()] }, assigneeId: actorId })
+      .sort({ updatedAt: -1 })
+      .limit(50)
+      .lean();
+    for (const t of tasks) {
+      const d = byId.get(t.workspaceId);
+      if (!d) continue;
+      const id = String(t._id) + "-" + t.version;
+      items.push({
+        id,
+        workspaceId: t.workspaceId,
+        title: d.name + " · " + String(t.title),
+        kind: t.version === 1 ? "assignment" : "update",
+        at: t.updatedAt.toISOString(),
+        read: !!d.receipts?.some((r) => r.userId === actorId && r.id === id),
+      });
+    }
+    return {
+      items: items.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 100),
+    };
+  }
+  async manageTeam({
+    actorId,
+    email,
+    workspaceId,
+    action,
+    target,
+  }: {
+    actorId: string;
+    email: string;
+    workspaceId: string;
+    action: string;
+    target: string;
+  }) {
+    if (
+      !this.validIds(actorId, workspaceId) ||
+      !email ||
+      !target ||
+      target.length > 254
+    )
+      throw invalid("INVALID_TEAM_REQUEST");
+    const owner = {
+      _id: workspaceId,
+      members: { $elemMatch: { userId: actorId, role: "owner" } },
+    };
+    const now = new Date();
+    const invitation = { id: target, email, expires: { $gt: now } };
+    const recipient = { _id: workspaceId, pending: { $elemMatch: invitation } };
+    let ok = false;
+    if (action === "invite") {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target) || target === email)
+        throw invalid("INVALID_EMAIL");
+      const entry = {
+        id: randomBytes(16).toString("hex"),
+        email: target,
+        created: now,
+        expires: new Date(+now + 172800000),
+        read: false,
+      };
+      await this.workspaces.updateOne(owner, {
+        $pull: { pending: { expires: { $lte: now } } },
+      });
+      ok = !!(
+        await this.workspaces.updateOne(
+          {
+            ...owner,
+            "pending.19": { $exists: false },
+            "members.9": { $exists: false },
+            "pending.email": { $ne: target },
+          },
+          { $push: { pending: entry } },
+        )
+      ).modifiedCount;
+    } else if (action === "revoke") {
+      ok = !!(
+        await this.workspaces.updateOne(
+          { ...owner, "pending.email": target },
+          { $pull: { pending: { email: target } } },
+        )
+      ).modifiedCount;
+    } else if (
+      action === "remove" &&
+      isValidObjectId(target) &&
+      target !== actorId
+    ) {
+      ok = !!(
+        await this.workspaces.updateOne(
+          { ...owner, "members.userId": target },
+          {
+            $pull: {
+              members: { userId: target, role: "member" },
+              receipts: { userId: target },
+            },
+          },
+        )
+      ).matchedCount;
+    } else if (action === "accept") {
+      ok = !!(
+        await this.workspaces.updateOne(
+          {
+            ...recipient,
+            "members.userId": { $ne: actorId },
+            "members.9": { $exists: false },
+          },
+          {
+            $pull: { pending: { id: target, email } },
+            $push: { members: { userId: actorId, role: "member" } },
+          },
+        )
+      ).modifiedCount;
+    } else if (action === "decline") {
+      ok = !!(
+        await this.workspaces.updateOne(recipient, {
+          $pull: { pending: { id: target, email } },
+        })
+      ).modifiedCount;
+    } else if (action === "read" && /^[a-f0-9]{32}$/.test(target)) {
+      ok = !!(
+        await this.workspaces.updateOne(recipient, {
+          $set: { "pending.$.read": true },
+        })
+      ).matchedCount;
+    } else if (action === "read" && /^[a-f0-9]{24}-[0-9]+$/.test(target)) {
+      const [id, version] = target.split("-");
+      if (
+        await this.tasks.exists({
+          _id: id,
+          workspaceId,
+          version: Number(version),
+          assigneeId: actorId,
+        })
+      )
+        ok = !!(
+          await this.workspaces.updateOne(
+            { _id: workspaceId, "members.userId": actorId },
+            {
+              $push: {
+                receipts: {
+                  $each: [{ userId: actorId, id: target }],
+                  $slice: -500,
+                },
+              },
+            },
+          )
+        ).matchedCount;
+    }
+    if (!ok) throw invalid("TEAM_ACTION_UNAVAILABLE");
+    return { message: "OK" };
   }
   async createInvitation(input: { actorId: string; workspaceId: string }) {
     if (!isValidObjectId(input.actorId) || !isValidObjectId(input.workspaceId))

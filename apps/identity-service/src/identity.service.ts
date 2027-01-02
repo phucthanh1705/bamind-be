@@ -281,6 +281,22 @@ export class IdentityService implements OnModuleInit {
     );
     return { accessToken, tokenType: "Bearer", expiresIn, refreshToken };
   }
+  async sendInvitation({ email }: { email: string }) {
+    const url = new URL("/workspaces", required("APP_WEB_URL"));
+    try {
+      await this.mail.sendMail({
+        from: required("EMAIL_FROM").trim(),
+        to: email,
+        subject: "Bamind workspace invitation",
+        text:
+          "Sign in with this email and open Notifications to review your invitation within 48 hours. " +
+          url.toString(),
+      });
+    } catch {
+      return fail(status.UNAVAILABLE, "EMAIL_DELIVERY_FAILED");
+    }
+    return { message: "SENT" };
+  }
   async validateAccess(input: { accessToken: string }) {
     let claims: { sub?: string; tokenVersion?: number };
     try {
@@ -305,7 +321,11 @@ export class IdentityService implements OnModuleInit {
       })
       .lean();
     if (!user) return fail(status.UNAUTHENTICATED, "INVALID_ACCESS_TOKEN");
-    return { userId: user._id.toString(), roles: user.systemRoles };
+    return {
+      userId: user._id.toString(),
+      roles: user.systemRoles,
+      email: user.email,
+    };
   }
   async logout(input: { accessToken: string }) {
     const principal = await this.validateAccess(input);
