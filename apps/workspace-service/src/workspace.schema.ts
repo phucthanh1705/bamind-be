@@ -7,6 +7,17 @@ export const WorkspaceSchema = new Schema(
     description: { type: String, default: "", maxlength: 4000 },
     canvasLayout: { type: String, default: "" },
     canvasVersion: { type: Number, default: 0 },
+    pending: [
+      {
+        _id: false,
+        id: String,
+        email: String,
+        expires: Date,
+        created: Date,
+        read: Boolean,
+      },
+    ],
+    receipts: [{ _id: false, userId: String, id: String }],
     invitationHash: { type: String, select: false },
     invitationExpiresAt: { type: Date, select: false },
     members: [
@@ -20,6 +31,7 @@ export const WorkspaceSchema = new Schema(
   { timestamps: true, versionKey: false },
 );
 WorkspaceSchema.index({ "members.userId": 1, updatedAt: -1 });
+WorkspaceSchema.index({ "pending.email": 1 });
 WorkspaceSchema.index({ invitationHash: 1 }, { unique: true, sparse: true });
 
 export const NoteSchema = new Schema(

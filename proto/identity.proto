@@ -1,6 +1,7 @@
 syntax = "proto3";
 package identity;
 service IdentityService {
+  rpc SendInvitation (EmailRequest) returns (MessageReply);
   rpc GoogleLogin (TokenRequest) returns (LoginReply);
   rpc VerifyEmail (TokenRequest) returns (MessageReply);
   rpc Login (LoginRequest) returns (LoginReply);
@@ -12,7 +13,7 @@ service IdentityService {
   rpc Refresh (TokenRequest) returns (LoginReply);
 }
 message AccessRequest { string accessToken = 1; }
-message PrincipalReply { string userId = 1; repeated string roles = 2; }
+message PrincipalReply { string userId = 1; repeated string roles = 2; string email = 3; }
 message EmailRequest { string email = 1; }
 message ResetPasswordRequest { string token = 1; string password = 2; }
 message RegisterRequest { string name = 1; string email = 2; string password = 3; }

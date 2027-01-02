@@ -7,6 +7,11 @@ import { IdentityService } from "./identity.service";
 @UseGuards(GrpcAuthGuard)
 export class IdentityController {
   constructor(private readonly identity: IdentityService) {}
+  @GrpcMethod("IdentityService", "SendInvitation") sendInvitation(data: {
+    email: string;
+  }) {
+    return this.identity.sendInvitation(data);
+  }
   @GrpcMethod("IdentityService", "Refresh") refresh(data: { token: string }) {
     return this.identity.refresh(data);
   }

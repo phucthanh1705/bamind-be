@@ -50,7 +50,7 @@ Canvas layout endpoints require a workspace member bearer token. `GET /api/v1/wo
 
 Attachments use `GET` and `POST /api/v1/workspaces/:workspaceId/notes/:noteId/attachments`, and `DELETE /api/v1/workspaces/:workspaceId/notes/:noteId/attachments/:attachmentId`. The POST body has `name`, `mimeType`, and base64 `data`. A note accepts up to three files of 512,000 bytes each, limited to PNG, JPEG, GIF, WebP, PDF and plain text. All operations require workspace membership. Files are stored in MongoDB and returned as data URLs to authenticated clients.
 
-`POST /api/v1/workspaces/:workspaceId/ai/suggest` accepts `{ "scenario": "next_steps" | "subtasks" | "criteria", "noteId": "optional note ID" }`. It returns validated suggestions, without creating notes or tasks. Set `OPENAI_API_KEY` and `OPENAI_MODEL` on the gateway to enable it; without both, the service returns `AI_UNAVAILABLE`. Workspace goal and selected note content are sent to OpenAI when suggestions are requested. The OpenAI API has separate billing and may retain data according to its policies. [OpenAI API quickstart](https://developers.openai.com/api/docs/quickstart)
+`POST /api/v1/workspaces/:workspaceId/ai/suggest` accepts `{ "scenario": "next_steps" | "subtasks" | "criteria", "noteId": "optional note ID" }`. It returns validated suggestions, without creating notes or tasks. Set `OPENAI_API_KEY` and `OPENAI_MODEL` on the gateway to enable it; without both, the service returns `AI_UNAVAILABLE`. Requests can send the workspace goal, selected note, related titles and unresolved criteria or blockers to OpenAI. The OpenAI API has separate billing and may retain data according to its policies. [OpenAI API quickstart](https://developers.openai.com/api/docs/quickstart)
 
 Send `Authorization: Bearer <access-token>` on every request. The gateway validates the token with Identity before calling Workspace; the client must not supply an actor id.
 
@@ -66,6 +66,21 @@ Send `Authorization: Bearer <access-token>` on every request. The gateway valida
 ## Limitations
 
 This initial slice is not production-ready. Cross-instance rate limiting, audit trail, membership management, notes, tasks, AI, realtime, TLS, health checks, deployment and database integration tests remain to be implemented. gRPC uses a shared credential but traffic is not encrypted: use localhost and add TLS and network isolation before deploying across hosts. Logout and password reset increment `tokenVersion`; this is enforced only when consumers call Identity `ValidateAccess`. Refresh rotation is single-session; concurrent refresh requests can cause one to fail. RBAC policy is defined but not yet fully wired into business endpoints.
+
+### Team and notifications
+
+All routes below use the same bearer token and the `/api/v1/workspaces` prefix.
+
+- `POST /:workspaceId/team` takes `{ "action": "...", "target": "..." }`. Owners use `invite` or `revoke` with an email address, or `remove` with a member ID. The workspace allows up to 20 pending email invitations. They expire in 48 hours. Only owners see active `pendingEmails` in the members response.
+- Recipients use `accept` or `decline` with the notice ID. Identity supplies the verified email internally. Acceptance consumes the invitation and adds a member atomically. A successful invitation returns `OK` or `INBOX_ONLY` if email delivery failed. Email uses the existing Resend and web URL settings.
+- `GET /notifications/now` reads the inbox. Repeat `GET /notifications/wait` for updates with a 20-second timeout. Each response replaces the previous snapshot. Entries reflect active invitations and the latest versions of up to 50 assigned tasks. Send `read` with a notice ID to mark that version read. Workspace event streams emit `membership` to refresh member lists.
+- Invalid input returns `INVALID_TEAM_REQUEST` or `INVALID_EMAIL`. Unavailable or unauthorized actions return `TEAM_ACTION_UNAVAILABLE` without disclosing which condition failed.
+
+### Required work on Canvas
+
+Node metadata optionally includes `parentId` (a node ID or `__goal__`), `milestone`, and `confirmedAi`. A criterion can set `blocker`. Visual connectors do not affect completion. Cycles and missing parents return `INVALID_CANVAS_LAYOUT`. Setting a linked task to `done` returns HTTP 400 `WORK_INCOMPLETE` while any required criterion, blocker, or child work remains open. Empty required leaves need a criterion or a linked task.
+
+Deploy the updated protobuf definitions with Identity and Workspace before the gateway and web client. Existing workspaces need no backfill. Workspace adds an index on `pending.email`.
 
 ### Canvas previews and diagnostics
 

@@ -1,7 +1,7 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { IdentityService } from "./identity.service";
 import { UserSchema } from "./user.schema";
-import { model } from "mongoose";
+import { Mongoose } from "mongoose";
 
 describe("Google login", () => {
   const oldId = process.env.GOOGLE_CLIENT_ID,
@@ -98,7 +98,7 @@ describe("Google login", () => {
     await expect(setup().login()).rejects.toThrow("SERVICE_UNAVAILABLE");
   });
   test("requires a password for legacy users and isolates Google identities", async () => {
-    const User = model("GoogleProfileTest", UserSchema);
+    const User = new Mongoose().model("GoogleProfileTest", UserSchema);
     const row = { email: "test@example.com", name: "Example" };
     await expect(new User(row).validate()).rejects.toThrow("passwordHash");
     await new User({ ...row, googleSub: "123" }).validate();
