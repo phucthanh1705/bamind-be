@@ -12,6 +12,7 @@ service WorkspaceService {
   rpc AcceptInvitation (AcceptInvitationRequest) returns (WorkspaceReply);
   rpc ListMembers (WorkspaceRequest) returns (MembersReply);
   rpc ListNotes (WorkspaceRequest) returns (NotesReply);
+  rpc ConfirmSuggestion (ConfirmSuggestionRequest) returns (ConfirmedNode);
   rpc CreateNote (CreateNoteRequest) returns (NoteReply);
   rpc UpdateNote (UpdateNoteRequest) returns (NoteReply);
   rpc DeleteNote (DeleteEntityRequest) returns (WorkspaceMessage);
@@ -46,6 +47,12 @@ message WorkspaceReply { string id = 1; string name = 2; string goal = 3; string
 message WorkspaceListReply { repeated WorkspaceReply workspaces = 1; }
 message NoteReply { string id = 1; string workspaceId = 2; string authorId = 3; string title = 4; string content = 5; double x = 6; double y = 7; int32 version = 8; string createdAt = 9; string updatedAt = 10; }
 message NotesReply { repeated NoteReply notes = 1; }
+message ConfirmSuggestionRequest {
+ string actorId = 1; string workspaceId = 2; string nodeId = 3; string parentId = 4;
+ string title = 5; string content = 6; string kind = 7; repeated string criteria = 8;
+ double x = 9; double y = 10; int32 expectedVersion = 11;
+}
+message ConfirmedNode { NoteReply note = 1; CanvasLayoutReply canvas = 2; }
 message CreateNoteRequest { string actorId = 1; string workspaceId = 2; string title = 3; string content = 4; double x = 5; double y = 6; }
 message UpdateNoteRequest { string actorId = 1; string workspaceId = 2; string noteId = 3; string title = 4; string content = 5; double x = 6; double y = 7; int32 expectedVersion = 8; }
 message DeleteEntityRequest { string actorId = 1; string workspaceId = 2; string entityId = 3; int32 expectedVersion = 4; }

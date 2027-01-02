@@ -1,6 +1,20 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { beforeEach, afterEach, describe, expect, test } from "bun:test";
 import { generateSuggestions } from "./ai-suggestions";
 
+const env = {
+  AI_PROVIDER: process.env.AI_PROVIDER,
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+  GEMINI_MODEL: process.env.GEMINI_MODEL,
+};
+beforeEach(() => {
+  process.env.AI_PROVIDER = "openai";
+});
+afterEach(() => {
+  for (const k of ["AI_PROVIDER", "GEMINI_API_KEY", "GEMINI_MODEL"] as const) {
+    if (env[k] === undefined) delete process.env[k];
+    else process.env[k] = env[k];
+  }
+});
 const originalFetch = globalThis.fetch;
 const originalKey = process.env.OPENAI_API_KEY;
 const originalModel = process.env.OPENAI_MODEL;
@@ -79,5 +93,90 @@ describe("AI suggestions", () => {
             suggestions: [{ title: "", suggestedKind: "bad" }],
           })) as unknown as typeof fetch;
     await expect(generateSuggestions(input)).rejects.toThrow();
+  });
+});
+
+describe("Gemini", () => {
+  beforeEach(() => {
+    process.env.AI_PROVIDER = "gemini";
+    process.env.GEMINI_MODEL = "gemini-3.5-flash-lite";
+    process.env.GEMINI_API_KEY = "fake-key";
+  });
+  const response = (data: unknown) =>
+    Response.json({
+      candidates: [
+        {
+          finishReason: "STOP",
+          content: { parts: [{ text: JSON.stringify(data) }] },
+        },
+      ],
+    });
+  const draft = {
+    title: "Review",
+    summary: "Verify navigation",
+    criteria: ["Check tabs"],
+    suggestedKind: "next_step",
+  };
+  for (const scenario of ["subtasks", "criteria", "next_steps"] as const) {
+    test("classifies then generates " + scenario, async () => {
+      let calls = 0;
+      globalThis.fetch = (async (url: string, options: RequestInit) => {
+        expect(url).toBe(
+          "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        );
+        expect(new Headers(options.headers).get("x-goog-api-key")).toBe(
+          "fake-key",
+        );
+        expect(options.body).toContain(scenario);
+        return response(
+          ++calls === 1 ? { relevant: true } : { suggestions: [draft] },
+        );
+      }) as unknown as typeof fetch;
+      const result = await generateSuggestions({ ...input, scenario });
+      expect(result.suggestions[0]).toMatchObject({ ...draft, scenario });
+      expect(calls).toBe(2);
+    });
+  }
+  test("missing credentials never fall back", async () => {
+    delete process.env.GEMINI_API_KEY;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return response({});
+    }) as unknown as typeof fetch;
+    await expect(generateSuggestions(input)).rejects.toMatchObject({
+      status: 503,
+    });
+    expect(calls).toBe(0);
+  });
+  test("rejects unrelated notes", async () => {
+    globalThis.fetch = (async () =>
+      response({ relevant: false })) as unknown as typeof fetch;
+    await expect(generateSuggestions(input)).rejects.toMatchObject({
+      response: { code: "OFF_TOPIC" },
+    });
+  });
+  test("rejects duplicate drafts", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () =>
+      response(
+        ++calls === 1 ? { relevant: true } : { suggestions: [draft, draft] },
+      )) as unknown as typeof fetch;
+    await expect(generateSuggestions(input)).rejects.toMatchObject({
+      response: { code: "AI_INVALID_RESPONSE" },
+    });
+  });
+  test("maps quota and timeout errors", async () => {
+    globalThis.fetch = (async () =>
+      new Response(null, { status: 429 })) as unknown as typeof fetch;
+    await expect(generateSuggestions(input)).rejects.toMatchObject({
+      status: 429,
+    });
+    globalThis.fetch = (async () => {
+      throw new DOMException("timeout", "TimeoutError");
+    }) as unknown as typeof fetch;
+    await expect(generateSuggestions(input)).rejects.toMatchObject({
+      status: 503,
+    });
   });
 });

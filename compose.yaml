@@ -33,6 +33,10 @@ services:
     container_name: identity-local
     command: ["bun", "dist/apps/identity-service/src/main.js"]
     environment:
+      LIVEKIT_API_SECRET: ""
+      LIVEKIT_API_KEY: ""
+      GEMINI_API_KEY: ""
+      OPENAI_API_KEY: ""
       IDENTITY_GRPC_BIND: 0.0.0.0:50051
       MONGODB_SRV: "false"
       MONGODB_HOST: mongo
@@ -48,6 +52,10 @@ services:
     container_name: workspace-local
     command: ["bun", "dist/apps/workspace-service/src/main.js"]
     environment:
+      LIVEKIT_API_SECRET: ""
+      LIVEKIT_API_KEY: ""
+      GEMINI_API_KEY: ""
+      OPENAI_API_KEY: ""
       WORKSPACE_GRPC_BIND: 0.0.0.0:50052
       MONGODB_SRV: "false"
       MONGODB_HOST: mongo
