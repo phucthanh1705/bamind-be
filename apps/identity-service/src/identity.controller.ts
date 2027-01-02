@@ -20,12 +20,10 @@ export class IdentityController {
   }) {
     return this.identity.logout(data);
   }
-  @GrpcMethod("IdentityService", "Register") register(data: {
-    name: string;
-    email: string;
-    password: string;
+  @GrpcMethod("IdentityService", "GoogleLogin") googleLogin(data: {
+    token: string;
   }) {
-    return this.identity.register(data);
+    return this.identity.googleLogin(data);
   }
   @GrpcMethod("IdentityService", "VerifyEmail") verifyEmail(data: {
     token: string;

@@ -104,3 +104,67 @@ describe("identity service", () => {
     expect(update.$unset).toHaveProperty("passwordResetTokenHash");
   });
 });
+
+test("registration links match the stored hash and a rejected delivery releases the email", async () => {
+  const web = process.env.APP_WEB_URL,
+    from = process.env.EMAIL_FROM;
+  process.env.APP_WEB_URL = "https://app.example.com";
+  process.env.EMAIL_FROM = "sender@example.com";
+  try {
+    let stored = "";
+    let removed: unknown;
+    let text = "";
+    const service = new IdentityService(
+      {
+        create: async (row: { verificationTokenHash: string }) => {
+          stored = row.verificationTokenHash;
+        },
+        deleteOne: async (filter: unknown) => {
+          removed = filter;
+        },
+      } as never,
+      {} as never,
+    );
+    const input = {
+      name: "Test",
+      email: "Test@example.com",
+      password: "example-password",
+    };
+    Object.assign(service, {
+      mail: {
+        sendMail: async (msg: { text: string }) => {
+          text = msg.text;
+        },
+      },
+    });
+    expect(await service.register(input)).toEqual({
+      message: "VERIFICATION_EMAIL_SENT",
+    });
+    const token = text.match(
+      /https:\/\/app\.example\.com\/verify-email\?token=([a-f0-9]{64})/,
+    )?.[1];
+    expect(token).toBeDefined();
+    expect(tokenHash(token!)).toBe(stored);
+    expect(removed).toBeUndefined();
+    Object.assign(service, {
+      mail: {
+        sendMail: async () => {
+          throw new Error("delivery failed");
+        },
+      },
+    });
+    await expect(
+      service.register({ ...input, email: "Second@example.com" }),
+    ).rejects.toThrow("EMAIL_DELIVERY_FAILED");
+    expect(removed).toEqual({
+      email: "second@example.com",
+      verificationTokenHash: stored,
+      emailVerifiedAt: null,
+    });
+  } finally {
+    if (web === undefined) delete process.env.APP_WEB_URL;
+    else process.env.APP_WEB_URL = web;
+    if (from === undefined) delete process.env.EMAIL_FROM;
+    else process.env.EMAIL_FROM = from;
+  }
+});

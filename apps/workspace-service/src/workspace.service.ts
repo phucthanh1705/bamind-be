@@ -792,7 +792,10 @@ export class WorkspaceService {
         message: "INVALID_ACCESS_TOKEN",
       });
     const docs = await this.workspaces
-      .find({ "members.userId": input.actorId })
+      .find(
+        { "members.userId": input.actorId },
+        { name: 1, goal: 1, description: 1, "members.$": 1 },
+      )
       .sort({ updatedAt: -1 })
       .limit(100)
       .lean();

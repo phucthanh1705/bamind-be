@@ -1,5 +1,6 @@
 import "reflect-metadata";
 import {
+  Logger,
   Body,
   Controller,
   HttpException,
@@ -35,6 +36,7 @@ import {
 } from "class-validator";
 import { firstValueFrom, Observable, timeout } from "rxjs";
 import { status } from "@grpc/grpc-js";
+import { attachPreviews, workspaceTracker } from "./previews";
 import helmet from "helmet";
 import { generateSuggestions } from "./ai-suggestions";
 import { CanvasEvents, type CanvasEvent } from "./canvas-events";
@@ -45,12 +47,26 @@ import {
   internalSecret,
 } from "../../../libs/shared/grpc-auth";
 
+function reportWorkspaceFailure(stage: string, error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  Logger.warn(
+    stage +
+      " failed: " +
+      (typeof code === "number"
+        ? "gRPC " + code
+        : error instanceof Error && error.name === "TimeoutError"
+          ? "timeout"
+          : "unknown"),
+    "WorkspaceGateway",
+  );
+}
+
 class LoginDto {
   @IsEmail() @MaxLength(254) email!: string;
   @IsString() @Length(8, 128) password!: string;
 }
-class RegisterDto extends LoginDto {
-  @IsString() @Length(1, 100) @Matches(/\S/) name!: string;
+class GoogleLoginDto {
+  @IsString() @Length(1, 8192) token!: string;
 }
 class VerifyDto {
   @IsString() @Matches(/^[a-f0-9]{64}$/) token!: string;
@@ -115,7 +131,7 @@ class AiSuggestionDto {
   @IsOptional() @IsString() @Matches(/^[a-f0-9]{24}$/i) noteId?: string;
 }
 type IdentityClient = {
-  register(data: RegisterDto): Observable<unknown>;
+  googleLogin(data: { token: string }): Observable<SessionReply>;
   verifyEmail(data: VerifyDto): Observable<unknown>;
   login(data: LoginDto): Observable<SessionReply>;
   refresh(data: { token: string }): Observable<SessionReply>;
@@ -177,7 +193,8 @@ class AuthController implements OnModuleInit {
         [status.UNAVAILABLE]: 503,
       };
       const knownCodes = new Set([
-        "EMAIL_ALREADY_REGISTERED",
+        "GOOGLE_LOGIN_FAILED",
+        "GOOGLE_EMAIL_IN_USE",
         "EMAIL_DELIVERY_FAILED",
         "VERIFICATION_TOKEN_INVALID_OR_EXPIRED",
         "INVALID_CREDENTIALS",
@@ -197,8 +214,25 @@ class AuthController implements OnModuleInit {
       );
     }
   }
-  @Post("register") register(@Body() data: RegisterDto) {
-    return this.call(this.identity.register(data));
+  @Post("register") register() {
+    throw new HttpException({ code: "REGISTRATION_DISABLED" }, 410);
+  }
+  @Post("google") async googleLogin(
+    @Body() data: GoogleLoginDto,
+    @Headers("origin") origin: string | undefined,
+    @Res({ passthrough: true }) response: CookieResponse,
+  ) {
+    if (!origin || origin !== process.env.APP_WEB_URL)
+      throw new HttpException({ code: "INVALID_ORIGIN" }, 403);
+    const reply = (await this.call(
+      this.identity.googleLogin(data),
+    )) as SessionReply;
+    response.cookie("bamind_refresh", reply.refreshToken, cookieOptions());
+    return {
+      accessToken: reply.accessToken,
+      tokenType: reply.tokenType,
+      expiresIn: reply.expiresIn,
+    };
   }
   @Post("verify-email") verify(@Body() data: VerifyDto) {
     return this.call(this.identity.verifyEmail(data));
@@ -337,6 +371,7 @@ type WorkspaceClient = {
   deleteTask(data: Record<string, unknown>): Observable<unknown>;
   convertNoteToTask(data: Record<string, unknown>): Observable<unknown>;
 };
+@Throttle({ default: { getTracker: workspaceTracker } })
 @Controller("api/v1/workspaces")
 class WorkspaceController implements OnModuleInit {
   private identity!: IdentityClient;
@@ -354,6 +389,13 @@ class WorkspaceController implements OnModuleInit {
       this.workspaceClient.getService<WorkspaceClient>("WorkspaceService"),
     );
   }
+  async authorizePreview(auth: string, workspaceId: string) {
+    const actorId = await this.actor(auth);
+    await this.entityCall(
+      this.workspace.getWorkspace({ actorId, workspaceId }),
+    );
+    return actorId;
+  }
   private async actor(authorization?: string): Promise<string> {
     const match = /^Bearer ([^\s]+)$/.exec(authorization ?? "");
     if (!match) throw new HttpException({ code: "INVALID_ACCESS_TOKEN" }, 401);
@@ -368,6 +410,7 @@ class WorkspaceController implements OnModuleInit {
     } catch (error) {
       if ((error as { code?: number }).code === status.UNAUTHENTICATED)
         throw new HttpException({ code: "INVALID_ACCESS_TOKEN" }, 401);
+      reportWorkspaceFailure("validateAccess", error);
       throw new HttpException({ code: "SERVICE_UNAVAILABLE" }, 503);
     }
   }
@@ -398,7 +441,9 @@ class WorkspaceController implements OnModuleInit {
       throw new HttpException({ code: "SERVICE_UNAVAILABLE" }, 503);
     }
   }
-  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @Throttle({
+    default: { limit: 60, ttl: 60000, getTracker: workspaceTracker },
+  })
   @Get(":workspaceId/canvas/events")
   async canvasEvents(
     @Headers("authorization") authorization: string | undefined,
@@ -488,7 +533,11 @@ class WorkspaceController implements OnModuleInit {
       content,
     });
   }
-  @Get(":workspaceId/notes/:noteId/attachments") async listAttachments(
+  @Throttle({
+    default: { limit: 90, ttl: 60000, getTracker: workspaceTracker },
+  })
+  @Get(":workspaceId/notes/:noteId/attachments")
+  async listAttachments(
     @Headers("authorization") authorization: string | undefined,
     @Param("workspaceId") workspaceId: string,
     @Param("noteId") noteId: string,
@@ -536,7 +585,9 @@ class WorkspaceController implements OnModuleInit {
     this.events.publish(workspaceId, { type: "attachments", noteId });
     return result;
   }
-  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @Throttle({
+    default: { limit: 60, ttl: 60000, getTracker: workspaceTracker },
+  })
   @Get(":workspaceId/canvas/layout")
   async getCanvasLayout(
     @Headers("authorization") authorization: string | undefined,
@@ -549,7 +600,9 @@ class WorkspaceController implements OnModuleInit {
       }),
     );
   }
-  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @Throttle({
+    default: { limit: 60, ttl: 60000, getTracker: workspaceTracker },
+  })
   @Put(":workspaceId/canvas/layout")
   async putCanvasLayout(
     @Headers("authorization") authorization: string | undefined,
@@ -569,7 +622,11 @@ class WorkspaceController implements OnModuleInit {
     });
     return result;
   }
-  @Get(":workspaceId/notes") async listNotes(
+  @Throttle({
+    default: { limit: 90, ttl: 60000, getTracker: workspaceTracker },
+  })
+  @Get(":workspaceId/notes")
+  async listNotes(
     @Headers("authorization") authorization: string | undefined,
     @Param("workspaceId") workspaceId: string,
   ) {
@@ -598,7 +655,11 @@ class WorkspaceController implements OnModuleInit {
     this.events.publish(workspaceId, { type: "notes" });
     return result;
   }
-  @Put(":workspaceId/notes/:noteId") async updateNote(
+  @Throttle({
+    default: { limit: 90, ttl: 60000, getTracker: workspaceTracker },
+  })
+  @Put(":workspaceId/notes/:noteId")
+  async updateNote(
     @Headers("authorization") authorization: string | undefined,
     @Param("workspaceId") workspaceId: string,
     @Param("noteId") noteId: string,
@@ -636,7 +697,11 @@ class WorkspaceController implements OnModuleInit {
     this.events.publish(workspaceId, { type: "notes" });
     return result;
   }
-  @Get(":workspaceId/tasks") async listTasks(
+  @Throttle({
+    default: { limit: 90, ttl: 60000, getTracker: workspaceTracker },
+  })
+  @Get(":workspaceId/tasks")
+  async listTasks(
     @Headers("authorization") authorization: string | undefined,
     @Param("workspaceId") workspaceId: string,
   ) {
@@ -794,9 +859,10 @@ class WorkspaceController implements OnModuleInit {
     const actorId = await this.actor(authorization);
     try {
       return await firstValueFrom(
-        this.workspace.listWorkspaces({ actorId }).pipe(timeout(5000)),
+        this.workspace.listWorkspaces({ actorId }).pipe(timeout(10000)),
       );
-    } catch {
+    } catch (error) {
+      reportWorkspaceFailure("listWorkspaces", error);
       throw new HttpException({ code: "SERVICE_UNAVAILABLE" }, 503);
     }
   }
@@ -888,6 +954,10 @@ async function bootstrap() {
   );
   if (process.env.APP_WEB_URL)
     app.enableCors({ origin: process.env.APP_WEB_URL, credentials: true });
+  const controller = app.get(WorkspaceController);
+  attachPreviews(app.getHttpServer(), (auth, id) =>
+    controller.authorizePreview(auth, id),
+  );
   await app.listen(Number(process.env.GATEWAY_PORT || 3001));
 }
 void bootstrap();

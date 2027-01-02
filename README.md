@@ -14,17 +14,18 @@ Compose supplies the internal gRPC addresses and bind addresses; leave the local
 2. Set `MONGODB_HOST`, credentials, and connection options. For Atlas set `MONGODB_SRV=true`, leave `MONGODB_PORT` empty, and use the Atlas hostname without a scheme or path. Set `MONGODB_AUTH_SOURCE=admin` if required by your Atlas user; credentials are URL-encoded automatically. For local MongoDB set `MONGODB_SRV=false`, host to `127.0.0.1` and port to `27017`.
 3. Set `JWT_ACCESS_SECRET` to a random secret of at least 32 characters.
    Set `INTERNAL_GRPC_SECRET` to a different random secret of at least 32 characters shared by the gateway and services.
-4. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, and `EMAIL_FROM` from your email provider. Set `APP_WEB_URL` to the frontend origin. Verification links point to `/verify-email?token=...`.
+4. Set `APP_WEB_URL` to the exact frontend origin. Create a Google OAuth Web application with that authorized JavaScript origin. Set `GOOGLE_CLIENT_ID` on Identity and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` at frontend build time to the same client ID. No client secret is used.
 5. Set `AUTH_DB_NAME` and `WORKSPACE_DB_NAME` to distinct databases. The current Identity service owns both user and authentication data in `AUTH_DB_NAME`; `USER_DB_NAME` is reserved and is not used until a separate user service is implemented. There is no shared `MONGODB_DATABASE`: each service selects its own database.
 6. Run `make install`, then `make run-all` to build once and run Identity, Workspace, and Gateway together. Press Ctrl+C to stop them. Alternatively, run `make identity`, `make workspace` and `make gateway` in separate terminals. Bun automatically loads `.env`. gRPC binds to localhost by default; do not expose it publicly.
 
 ## Auth API
 
-Transactional email (registration verification, resend verification, and password reset) uses the Resend HTTPS API. Set `RESEND_API_KEY` and `EMAIL_FROM` (an address on a verified Resend domain). `APP_WEB_URL` determines verification/reset link destinations. SMTP variables are no longer used. Missing email configuration prevents Identity startup; delivery failures keep the existing `EMAIL_DELIVERY_FAILED` API behavior. Configure and verify your sender at https://resend.com/docs/dashboard/domains/introduction. Provider acceptance does not guarantee inbox delivery.
+Resend is optional for legacy email verification and password recovery. Set `RESEND_API_KEY` and `EMAIL_FROM` for these features. Google login uses no email delivery. The sparse unique index on `googleSub` leaves existing password profiles unchanged. Ensure the index exists before enabling traffic if automatic index creation is disabled.
 
 Endpoints are under `/api/v1/auth`, accept JSON, and return HTTP 201 on success.
 
-- `POST /register`: `{ "name": "Example", "email": "user@example.com", "password": "at-least-8-characters" }`. Sends a 24-hour single-use verification link.
+- `POST /register` returns 410 REGISTRATION_DISABLED. Existing password login remains available.
+- `POST /google` accepts JSON with a Google ID token in `token`. Requires the configured browser Origin. Returns the same session and HttpOnly cookie as /login. Errors include 401 GOOGLE_LOGIN_FAILED, 409 GOOGLE_EMAIL_IN_USE (use existing credentials), 403 INVALID_ORIGIN and 503 SERVICE_UNAVAILABLE. Profiles are matched by Google subject only.
 - `POST /verify-email`: `{ "token": "..." }`. The frontend submits the token from the verification link.
 - `POST /login`: `{ "email": "user@example.com", "password": "..." }`. Only verified accounts receive a 15-minute bearer access token.
 - Login also sets a 7-day `HttpOnly`, `SameSite=Strict` refresh cookie. `POST /refresh` consumes and rotates it and returns a new access token. Only the most recently logged-in refresh session per account is retained. Set `COOKIE_SECURE=true` when using HTTPS; the browser must send credentials and the frontend origin must match `APP_WEB_URL`.
@@ -65,3 +66,11 @@ Send `Authorization: Bearer <access-token>` on every request. The gateway valida
 ## Limitations
 
 This initial slice is not production-ready. Cross-instance rate limiting, audit trail, membership management, notes, tasks, AI, realtime, TLS, health checks, deployment and database integration tests remain to be implemented. gRPC uses a shared credential but traffic is not encrypted: use localhost and add TLS and network isolation before deploying across hosts. Logout and password reset increment `tokenVersion`; this is enforced only when consumers call Identity `ValidateAccess`. Refresh rotation is single-session; concurrent refresh requests can cause one to fail. RBAC policy is defined but not yet fully wired into business endpoints.
+
+### Canvas previews and diagnostics
+
+The web client opens `/canvas-preview` directly on the gateway over WSS. Set `APP_WEB_URL` to the exact web origin (no trailing slash). The gateway needs the same `JWT_ACCESS_SECRET` as Identity for per-account workspace throttling. Missing or invalid signatures use the IP budget. Identity still checks access and membership is checked by Workspace.
+
+The first socket frame contains `{token, workspaceId}` with the in-memory access token. Never log frames. After `{ready:true}`, send only `{id,x,y}` for a note drag. Peers receive `{workspaceId,id,x,y}` as transient previews. Invalid joins close with 1008. Membership is rechecked every 30 seconds. Rooms are in memory on one gateway instance. Versioned REST writes and SSE remain authoritative.
+
+For workspace HTTP 503 responses, check WorkspaceGateway warnings for the failing operation (validateAccess or listWorkspaces) and gRPC status or timeout. For EMAIL_DELIVERY_FAILED, check EmailSender warnings for the Resend HTTP status, network error or timeout. Avoid logging email contents or verification links.

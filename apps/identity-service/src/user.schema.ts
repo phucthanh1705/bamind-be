@@ -4,7 +4,14 @@ export const UserSchema = new Schema(
   {
     name: { type: String, required: true },
     email: { type: String, required: true, unique: true },
-    passwordHash: { type: String, required: true, select: false },
+    googleSub: { type: String, unique: true, sparse: true },
+    passwordHash: {
+      type: String,
+      required: function (this: { googleSub?: string }) {
+        return !this.googleSub;
+      },
+      select: false,
+    },
     emailVerifiedAt: { type: Date, default: null },
     verificationTokenHash: { type: String, select: false },
     verificationExpiresAt: { type: Date, select: false },

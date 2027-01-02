@@ -1,7 +1,7 @@
 syntax = "proto3";
 package identity;
 service IdentityService {
-  rpc Register (RegisterRequest) returns (MessageReply);
+  rpc GoogleLogin (TokenRequest) returns (LoginReply);
   rpc VerifyEmail (TokenRequest) returns (MessageReply);
   rpc Login (LoginRequest) returns (LoginReply);
   rpc ResendVerification (EmailRequest) returns (MessageReply);
